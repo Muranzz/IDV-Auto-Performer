@@ -5,8 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools/package_release.ps1
 #
 # Output (in dist/):
-#   IdentityVPerformanceAssistant.zip          update archive (IDV-Auto-Performer.exe at zip root)
-#   IdentityVPerformanceAssistant.zip.sha256   SHA-256 of the archive (lower-case hex + file name)
+#   IdentityVAutoPerformer.zip          update archive (IDV-Auto-Performer.exe at zip root)
+#   IdentityVAutoPerformer.zip.sha256   SHA-256 of the archive (lower-case hex + file name)
 #   version.txt                                current version, read from Cargo.toml
 #
 # Publish: create a GitHub Release whose tag is "v<version>" and upload the three files.
@@ -25,7 +25,7 @@ if (-not (Test-Path -LiteralPath $Exe)) {
     throw "Release binary not found: $Exe (run 'cargo build --release' first)"
 }
 
-$zipName = "IdentityVPerformanceAssistant.zip"
+$zipName = "IdentityVAutoPerformer.zip"
 $shaName = "$zipName.sha256"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

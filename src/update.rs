@@ -5,7 +5,7 @@
 //!   GitHub Releases API (`/releases/latest`), or from the semicolon-separated
 //!   `setting.ini` `[update] feed=...` base URLs when configured;
 //! * ask the user before downloading when a newer semantic version exists;
-//! * download `IdentityVPerformanceAssistant.zip` — for GitHub releases the
+//! * download `IdentityVAutoPerformer.zip` — for GitHub releases the
 //!   download tries a direct connection first and then falls back to the
 //!   community proxy prefixes in order — verify its SHA-256 (the asset digest
 //!   from the GitHub API, or the `.sha256` sidecar), then run the same
@@ -675,7 +675,7 @@ mod tests {
         let h = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
         assert_eq!(parse_sha256_text(h), Some(h.to_ascii_lowercase()));
         assert_eq!(
-            parse_sha256_text(&format!("{h}  IdentityVPerformanceAssistant.zip\n")),
+            parse_sha256_text(&format!("{h}  IdentityVAutoPerformer.zip\n")),
             Some(h.to_ascii_lowercase())
         );
         assert_eq!(parse_sha256_text("not-a-hash"), None);

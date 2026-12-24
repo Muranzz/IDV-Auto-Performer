@@ -188,8 +188,8 @@ powershell -ExecutionPolicy Bypass -File tools/package_release.ps1
 
 | 文件 | 用途 |
 |---|---|
-| `IdentityVPerformanceAssistant.zip` | 更新包，zip 根目录下是 `IDV-Auto-Performer.exe` |
-| `IdentityVPerformanceAssistant.zip.sha256` | 更新包 SHA-256（同时用于自定义 `feed` 更新源） |
+| `IdentityVAutoPerformer.zip` | 更新包，zip 根目录下是 `IDV-Auto-Performer.exe` |
+| `IdentityVAutoPerformer.zip.sha256` | 更新包 SHA-256（同时用于自定义 `feed` 更新源） |
 | `version.txt` | 当前版本号（自定义 `feed` 更新源使用） |
 
 Release 的 tag 使用 `v1.0.0` 形式（带不带 `v` 前缀都能识别）。发布前用户本地的 `setting.ini` 中 `[update] last` 记录当天已检查过，因此新版本通常在次日首次启动时被检测到。
