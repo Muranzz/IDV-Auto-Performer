@@ -1,0 +1,28 @@
+[package]
+name = "domiso-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Rust rewrite of DoMiSo-Universal: auto-play Genshin Impact instruments from numbered musical notation (jianpu)"
+license = "MIT"
+rust-version = "1.80"
+
+[[bin]]
+name = "Domiso-Genshin"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29.1"
+egui = "0.29.1"
+tray-icon = "0.19.3"
+rfd = "0.14.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["ico"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
