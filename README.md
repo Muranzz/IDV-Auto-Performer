@@ -1,3 +1,5 @@
+# IDV Auto Performer
+
 <div align="center">
   <img src="assets/icon.png" alt="IDV Auto Performer" width="112" />
   <h1>IDV Auto Performer</h1>
@@ -90,7 +92,7 @@
 ## 第五人格 36 键布局
 
 | 音区 | 白键（7 个） | 黑键（5 个） |
-| :---: | --- | --- |
+| :---: | :--- | :--- |
 | 低音 | `,` `.` `/` `I` `O` `P` `[` | `L` `;` `9` `0` `-` |
 | 中音 | `Z` `X` `C` `V` `B` `N` `M` | `S` `D` `G` `H` `J` |
 | 高音 | `Q` `W` `E` `R` `T` `Y` `U` | `2` `3` `5` `6` `7` |
@@ -126,7 +128,7 @@
 `setting.ini` 相关字段：
 
 | 段 | 键 | 说明 |
-| :---: | --- | --- |
+| :---: | :--- | :--- |
 | `[update]` | `nonAdminMode` | 非管理员模式（仅编辑与试听） |
 | `[update]` | `startupMusic` | 启动音效：启动时播放一次单音提示音 |
 | `[update]` | `inst` | 试听音色（0–127） |
