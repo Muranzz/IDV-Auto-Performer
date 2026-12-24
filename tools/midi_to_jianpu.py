@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a standard MIDI file (piano score) into DoMiSo jianpu text.
+"""Convert a standard MIDI file (piano score) into jianpu text for 第五人格演奏助手.
 
 The output follows the syntax understood by `src/sheet.rs`:
   * `1=C` / `1=G` ... key marker (base octave C4..B4, MIDI 60..71);
@@ -8,10 +8,10 @@ The output follows the syntax understood by `src/sheet.rs`:
   * duration markers `/` (halve), `-` (+1 beat), `.` (add half of last);
   * chords `( 1 3 5 )<dur>` for simultaneous notes;
   * a rest is encoded as an out-of-range note (`-------1<dur>`) which the
-    DoMiSo parser emits as pure delay (tune <= 0 is skipped, duration kept).
+    parser emits as pure delay (out-of-range pitch is skipped, duration kept).
 
-Pitch baseline: MIDI 60 = C4, matching the Genshin white-key map
-(48=C3 ... 83=B5) and Identity V's 21-white + 15-black key layout.
+Pitch baseline: MIDI 60 = C4, matching Identity V's complete 36-key layout
+(21 white keys + 15 black keys, 48=C3 ... 83=B5).
 Notes outside 48..83 after the octave shift are dropped (reported on stderr).
 
 Usage:

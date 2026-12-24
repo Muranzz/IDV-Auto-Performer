@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Independent reference implementation of the original AHK sheet parser.
 
-This mirrors `DoMiSo.ahk` line by line (not the Rust port) and is used by
-`tools/difftest.py` to differential-test `自动弹琴人偶.exe --dump`.
+This mirrors the parsing logic line by line (not the Rust port) and is used
+by `tools/difftest.py` to differential-test
+`IDV-Auto-Performer.exe --dump`.
 """
 import json
 import re
 import sys
 
-GENSHIN_MAP = {
-    48: 'z', 50: 'x', 52: 'c', 53: 'v', 55: 'b', 57: 'n', 59: 'm',
-    60: 'a', 62: 's', 64: 'd', 65: 'f', 67: 'g', 69: 'h', 71: 'j',
+# Identity V complete 36-key layout: 21 white keys + 15 black keys,
+# covering every semitone from MIDI 48 through 83.
+IDV_MAP = {
+    48: ',', 50: '.', 52: '/', 53: 'i', 55: 'o', 57: 'p', 59: '[',
+    60: 'z', 62: 'x', 64: 'c', 65: 'v', 67: 'b', 69: 'n', 71: 'm',
     72: 'q', 74: 'w', 76: 'e', 77: 'r', 79: 't', 81: 'y', 83: 'u',
+    49: 'l', 51: ';', 54: '9', 56: '0', 58: '-',
+    61: 's', 63: 'd', 66: 'g', 68: 'h', 70: 'j',
+    73: '2', 75: '3', 78: '5', 80: '6', 82: '7',
 }
 # AHK v1 array literal is 1-based: baseOffset[0] == "" -> 0 in arithmetic
 BASE_OFFSET = [0, 0, 2, 4, 5, 7, 9, 11]
@@ -61,8 +67,8 @@ def parse(content, note_data, instrument=0):
     base = 60
     beat_time = round(60000 / 80, 2)
     total_beats = 0.0
-    genshin = []
-    genshin_delay = 0.0
+    notes = []
+    note_delay = 0.0
     arpeggio_start = 0.0
     arpeggio_delay_set = 40.0
     arpeggio_delay = 0.0
@@ -112,12 +118,12 @@ def parse(content, note_data, instrument=0):
             back = float(m.group(1)) * beat_time
             if back <= ns.offset:
                 ns.delay(-back)
-                genshin_delay -= back
+                note_delay -= back
             else:
                 ns.offset = 0
-                genshin_delay = 0
+                note_delay = 0
 
-        def note_parser(tok, chord_state, chord_time, multiplet_state, genshin_delay,
+        def note_parser(tok, chord_state, chord_time, multiplet_state, note_delay,
                         arpeggio_delay, last_note_time, chord_cache, multiplet_cache,
                         total_beats):
             note_time = beat_time
@@ -129,7 +135,7 @@ def parse(content, note_data, instrument=0):
             note_time = extra_length(beat_time, tok['len'])
             this_note_beats = note_time / beat_time
             if chord_state == 1:
-                if note_tune > 0:
+                if 0 <= note_tune <= 127:
                     chord_cache.append([note_tune, note_time])
                     chord_time = note_time if note_time > chord_time else chord_time
             elif multiplet_state == 1:
@@ -138,27 +144,27 @@ def parse(content, note_data, instrument=0):
                 is_arpeggio = False
                 if arpeggio:
                     if note_time <= arpeggio_delay + 20:
-                        return chord_time, genshin_delay, arpeggio_delay, last_note_time, total_beats
+                        return chord_time, note_delay, arpeggio_delay, last_note_time, total_beats
                     is_arpeggio = True
                     ns.delay(-last_note_time)
                     ns.delay(arpeggio_delay_set)
-                    genshin_delay += arpeggio_delay_set - last_note_time
+                    note_delay += arpeggio_delay_set - last_note_time
                     arpeggio_delay += arpeggio_delay_set
                     note_time -= arpeggio_delay
                 else:
                     arpeggio_delay = 0.0
-                if note_tune > 0:
+                if 0 <= note_tune <= 127:
                     ns.note(note_tune, note_time)
                     ns.delay(note_time)
-                    genshin.append([int(round(genshin_delay)), int(round(note_time)),
-                                    GENSHIN_MAP.get(note_tune)])
+                    notes.append([int(round(note_delay)), int(round(note_time)),
+                                  IDV_MAP.get(note_tune)])
                 else:
                     ns.delay(note_time)
-                genshin_delay += note_time
+                note_delay += note_time
                 if not is_arpeggio:
                     total_beats += this_note_beats
             last_note_time = note_time
-            return chord_time, genshin_delay, arpeggio_delay, last_note_time, total_beats
+            return chord_time, note_delay, arpeggio_delay, last_note_time, total_beats
 
         for tok in [t for t in re.split(r'[ \t]+', line) if t]:
             m = re.match(r'^(~)?(-*|\+*)([0-7])(#|b)?((?:/|-|\.)*)\s?$', tok, re.I)
@@ -171,8 +177,8 @@ def parse(content, note_data, instrument=0):
                     'arpeggio': bool(m.group(1)), 'offs': offs,
                     'digit': int(m.group(3)), 'semitone': semitone, 'len': m.group(5),
                 }
-                chord_time, genshin_delay, arpeggio_delay, last_note_time, total_beats = note_parser(
-                    parsed_tok, chord, chord_time, multiplet, genshin_delay,
+                chord_time, note_delay, arpeggio_delay, last_note_time, total_beats = note_parser(
+                    parsed_tok, chord, chord_time, multiplet, note_delay,
                     arpeggio_delay, last_note_time, chord_cache, multiplet_cache, total_beats)
 
             m = re.search(r'(\(|\{)', tok)
@@ -194,10 +200,10 @@ def parse(content, note_data, instrument=0):
                         chord_time = extra_length(chord_time, m.group(2))
                     for c in chord_cache:
                         ns.note(c[0], chord_time)
-                        genshin.append([int(round(genshin_delay)), int(round(chord_time)),
-                                        GENSHIN_MAP.get(c[0])])
+                        notes.append([int(round(note_delay)), int(round(chord_time)),
+                                      IDV_MAP.get(c[0])])
                     ns.delay(chord_time)
-                    genshin_delay += chord_time
+                    note_delay += chord_time
                     total_beats += chord_time / beat_time
                 if m.group(1) == '}' and multiplet == 1:
                     multiplet = 0
@@ -208,12 +214,12 @@ def parse(content, note_data, instrument=0):
                     mk = mtime / mlen if mlen else 0
                     for c in multiplet_cache:
                         dur = mk * c[1]
-                        if c[0] > 0:
+                        if 0 <= c[0] <= 127:
                             ns.note(c[0], dur)
                         ns.delay(dur)
-                        genshin.append([int(round(genshin_delay)), int(round(dur)),
-                                        GENSHIN_MAP.get(c[0]) if c[0] > 0 else None])
-                        genshin_delay += dur
+                        notes.append([int(round(note_delay)), int(round(dur)),
+                                      IDV_MAP.get(c[0]) if 0 <= c[0] <= 127 else None])
+                        note_delay += dur
                     total_beats += mtime / beat_time
 
     note_count = 0
@@ -222,14 +228,14 @@ def parse(content, note_data, instrument=0):
         for ev in ns.timeline[off]:
             if ev[0] == 'NoteOn':
                 note_count += 1
-                if ev[1] in GENSHIN_MAP:
+                if ev[1] in IDV_MAP:
                     fit += 1
 
     return {
         'beats': total_beats,
         'note_count': note_count,
-        'genshin_fit_count': fit,
-        'genshin': genshin,
+        'fit_count': fit,
+        'notes': notes,
         'midi': {str(k): ns.timeline[k] for k in sorted(ns.timeline)},
     }
 

@@ -96,7 +96,16 @@ impl IniFile {
         self.get(section, key).unwrap_or(default).to_string()
     }
 
-    pub fn to_string(&self) -> String {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.to_string())
+    }
+}
+
+/// Serialize the INI file back to text: sections are written in their
+/// original order (and casing) where known, followed by any sections that
+/// were inserted at runtime; keys use lower-case names and CRLF line endings.
+impl std::fmt::Display for IniFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = String::new();
         let mut written = Vec::new();
         for disp in &self.section_order {
@@ -131,11 +140,7 @@ impl IniFile {
                 }
             }
         }
-        out
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.to_string())
+        f.write_str(&out)
     }
 }
 
@@ -144,25 +149,27 @@ impl IniFile {
 pub struct Settings {
     // [update]
     pub non_admin: bool,
+    /// Startup sound effect: plays a single short MIDI chime on launch.
+    /// The `[update] startupMusic` key is kept for existing config files.
     pub startup_music: bool,
     pub instrument: i32,
     pub log_level: i32,
     pub last_update: String,
     pub auto_update: bool,
     /// Optional semicolon-separated update feed base URLs. Each feed must
-    /// serve `version.txt`, `AutoPianoPuppet.zip` and its `.sha256` file.
-    /// Empty means this build has no configured update source.
+    /// serve `version.txt`, the update archive and its `.sha256` file.
+    /// Empty means the default GitHub Releases source is used.
     pub update_feed: String,
+    /// Optional semicolon-separated GitHub download proxy prefixes. Empty
+    /// means the built-in list in `update::DEFAULT_GITHUB_PROXIES`.
+    pub update_proxy: String,
     #[allow(dead_code)]
     pub mirror: i32,
     // [setup]
     pub global_mode: bool,
-    /// Game / key-layout mode: 0 Genshin Impact, 1 Identity V.
-    pub game_mode: i32,
-    /// Identity V only: enable its 15 black keys (complete 36-key layout).
-    pub idv_black_keys: bool,
-    /// Black-key handling mode: 0 ignore, 1 down, 2 up, 3 smart.
-    pub black_key_mode: i32,
+    /// What the main window's close button (and Alt+F4) does:
+    /// `true` = hide to the system tray (default), `false` = exit the app.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -175,11 +182,10 @@ impl Default for Settings {
             last_update: "0".to_string(),
             auto_update: true,
             update_feed: String::new(),
+            update_proxy: String::new(),
             mirror: 1,
             global_mode: false,
-            game_mode: 0,
-            idv_black_keys: false,
-            black_key_mode: 0,
+            close_to_tray: true,
         }
     }
 }
@@ -194,11 +200,29 @@ impl Settings {
             last_update: ini.get_string("update", "last", "0"),
             auto_update: ini.get_bool("update", "autoupdate", true),
             update_feed: ini.get_string("update", "feed", ""),
+            update_proxy: ini.get_string("update", "proxy", ""),
             mirror: ini.get_i32("update", "mirror", 1),
             global_mode: ini.get_bool("setup", "globalMode", false),
-            game_mode: crate::sheet::GameMode::parse_ini(ini.get("setup", "gameMode")).code(),
-            idv_black_keys: ini.get_bool("setup", "idvBlackKeys", false),
-            black_key_mode: ini.get_i32("setup", "blackKeyMode", 0),
+            close_to_tray: ini.get_bool("setup", "closeToTray", true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_to_tray_defaults_to_tray() {
+        let s = Settings::from_ini(&IniFile::parse(""));
+        assert!(s.close_to_tray);
+    }
+
+    #[test]
+    fn close_to_tray_reads_explicit_exit_mode() {
+        let s = Settings::from_ini(&IniFile::parse("[setup]\ncloseToTray=0\n"));
+        assert!(!s.close_to_tray);
+        let s = Settings::from_ini(&IniFile::parse("[setup]\ncloseToTray=1\n"));
+        assert!(s.close_to_tray);
     }
 }

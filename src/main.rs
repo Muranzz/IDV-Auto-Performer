@@ -1,18 +1,23 @@
 #![windows_subsystem = "windows"]
-//! Rust rewrite of Nigh/DoMiSo-Universal (AutoHotkey v1) — entry point.
+//! IDV Auto Performer (第五人格演奏助手) — application entry point.
 //!
-//! CLI modes kept for automation/testing:
-//!   `--out=version`            write `version.txt` (like the ahk2exe build step)
-//!   `--dump <sheet> <out.json>` parse a sheet and dump the result as JSON
-//!   `___ORIGIN_ME___ ...`       self-update helper mode (internal)
+//! Modes:
+//! * no arguments — launch the egui desktop app (with the system tray);
+//! * `--out=version` — write the current version to `version.txt` (packaging);
+//! * `--dump <sheet> <out.json>` — parse a sheet and dump JSON (tooling/tests);
+//! * `___ORIGIN_ME___ ...` — internal self-update helper mode.
+//!
+//! On startup the working directory is switched to the executable's folder so
+//! all relative paths (`setting.ini`, `乐谱\`, logs) live next to the binary.
 
 mod app;
 mod encrypt;
-mod genshin;
 mod hotkeys;
+mod library;
 mod logging;
 mod meta;
 mod midi;
+mod player;
 mod settings;
 mod sheet;
 mod update;
@@ -21,7 +26,7 @@ mod win;
 use std::path::{Path, PathBuf};
 
 use settings::{IniFile, Settings};
-use sheet::{parse_sheet_layout, BlackKeyMode, GameMode, KeyLayout};
+use sheet::parse_sheet;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -42,32 +47,15 @@ fn main() {
     }
 
     // test / automation hook: parse a sheet and dump JSON
-    //   --dump <sheet> <out.json> [--mode=idv] [--idv-blackkeys] [--blackmode=0..3]
-    // Without extra flags this stays on the Genshin / ignore-black-keys baseline.
+    //   --dump <sheet> <out.json>
+    // Always uses the Identity V 36-key layout.
     if args.len() >= 3 && args[1] == "--dump" {
         let out = args
             .get(3)
             .filter(|a| !a.starts_with("--"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("dump.json"));
-        let mut mode = GameMode::Genshin;
-        let mut idv_black = false;
-        let mut black_mode = BlackKeyMode::Off;
-        for a in args.iter().skip(3) {
-            if let Some(v) = a.strip_prefix("--mode=") {
-                mode = if v == "idv" || v == "identityv" || v == "第五人格" {
-                    GameMode::IdentityV
-                } else {
-                    GameMode::Genshin
-                };
-            } else if a == "--idv-blackkeys" {
-                idv_black = true;
-            } else if let Some(v) = a.strip_prefix("--blackmode=") {
-                black_mode = BlackKeyMode::from_code(v.parse().unwrap_or(0));
-            }
-        }
-        let layout = KeyLayout::new(mode, idv_black, black_mode);
-        dump_file(Path::new(&args[2]), &out, layout);
+        dump_file(Path::new(&args[2]), &out);
         return;
     }
 
@@ -93,12 +81,24 @@ fn main() {
         return;
     }
 
+    // Single instance: a second launch (or an old copy still hiding in the
+    // tray) must not open another main window / tray icon. Ask the running
+    // instance to show its main window and exit this process instead.
+    let Some(_single_instance) = win::acquire_single_instance() else {
+        return;
+    };
+    let activate_event = _single_instance.activation_handle();
+    if activate_event != 0 {
+        std::thread::spawn(move || {
+            while win::wait_for_activation_request(activate_event) {
+                app::request_show_window();
+            }
+        });
+    }
+
     logging::init(settings.log_level);
     let t = win::local_time();
-    logging::write(
-        &format!("启动于 {}-{:02}-{:02}", t.year, t.month, t.day),
-        0,
-    );
+    logging::write(&format!("启动于 {}-{:02}-{:02}", t.year, t.month, t.day), 0);
 
     win::timer_resolution_begin();
     let result = app::run();
@@ -109,7 +109,7 @@ fn main() {
     }
 }
 
-fn dump_file(input: &Path, output: &Path, layout: KeyLayout) {
+fn dump_file(input: &Path, output: &Path) {
     let data = std::fs::read(input).unwrap_or_default();
     let content: String = if encrypt::is_dms_bytes(&data) {
         encrypt::decrypt_dms(&data)
@@ -123,23 +123,20 @@ fn dump_file(input: &Path, output: &Path, layout: KeyLayout) {
             text
         }
     };
-    let parsed = parse_sheet_layout(&content, 0, layout);
+    let parsed = parse_sheet(&content, 0);
 
     let mut json = String::new();
     json.push_str("{\n");
     json.push_str(&format!("  \"beats\": {},\n", json_num(parsed.total_beats)));
     json.push_str(&format!("  \"note_count\": {},\n", parsed.note_count));
-    json.push_str(&format!(
-        "  \"genshin_fit_count\": {},\n",
-        parsed.genshin_fit_count
-    ));
+    json.push_str(&format!("  \"fit_count\": {},\n", parsed.fit_count));
     json.push_str(&format!(
         "  \"status\": \"{}\",\n",
         parsed.status_text().replace('"', "\\\"")
     ));
 
-    json.push_str("  \"genshin\": [");
-    for (i, n) in parsed.genshin.iter().enumerate() {
+    json.push_str("  \"notes\": [");
+    for (i, n) in parsed.notes.iter().enumerate() {
         if i > 0 {
             json.push(',');
         }

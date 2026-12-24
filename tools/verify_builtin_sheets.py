@@ -4,13 +4,11 @@
 For each recipe:
   1. recompute the expected keyboard events straight from the source MIDI
      (same note grouping rules as tools/midi_to_jianpu.py);
-  2. run the built Rust binary `--dump` on the bundled .txt in three layouts:
-       - Genshin mode, ignore black keys (default baseline);
-       - Genshin mode, smart black-key snapping (all notes playable);
-       - Identity V mode with 15 black keys enabled (36-key layout);
+  2. run the built Rust binary `--dump` on the bundled .txt using the single
+     Identity V 36-key layout (21 white keys + 15 black keys);
   3. compare event count, delays, durations, keys and fit counts.
 
-Usage: python tools/verify_builtin_sheets.py [path/to/自动弹琴人偶.exe]
+Usage: python tools/verify_builtin_sheets.py [path/to/IDV-Auto-Performer.exe]
 """
 import json
 import os
@@ -72,12 +70,7 @@ RECIPES = [
     },
 ]
 
-GENSHIN_MAP = {
-    48: "z", 50: "x", 52: "c", 53: "v", 55: "b", 57: "n", 59: "m",
-    60: "a", 62: "s", 64: "d", 65: "f", 67: "g", 69: "h", 71: "j",
-    72: "q", 74: "w", 76: "e", 77: "r", 79: "t", 81: "y", 83: "u",
-}
-# Identity V full 36-key layout (black keys enabled) from src/sheet.rs.
+# Identity V full 36-key layout from src/sheet.rs (the only supported layout).
 IDV_MAP = {
     48: ",", 49: "l", 50: ".", 51: ";", 52: "/", 53: "i", 54: "9",
     55: "o", 56: "0", 57: "p", 58: "-", 59: "[",
@@ -131,70 +124,52 @@ def expected_events(recipe):
     return events, key, bpm, len(notes)
 
 
-def expected_key(p, layout, key_name):
-    if layout == "genshin_ignore":
-        return GENSHIN_MAP.get(p)
-    if layout == "genshin_smart":
-        k = GENSHIN_MAP.get(p)
-        if k:
-            return k
-        rel = (p - (60 + ((conv.KEY_PC[key_name] - 60) % 12))) % 12
-        acc = conv.CHROMATIC[rel][1]
-        return GENSHIN_MAP.get(p - 1 if acc == "b" else p + 1)
-    if layout == "idv_black":
-        return IDV_MAP.get(p)
-    raise ValueError(layout)
+def expected_key(p):
+    return IDV_MAP.get(p)
 
 
-def dump(exe, sheet, flags):
+def dump(exe, sheet):
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "dump.json")
-        cmd = [exe, "--dump", sheet, out] + flags
-        subprocess.run(cmd, check=True)
+        subprocess.run([exe, "--dump", sheet, out], check=True)
         with open(out, encoding="utf-8") as f:
             return json.load(f)
 
 
 def main():
     exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        ROOT, "target", "release", "自动弹琴人偶.exe")
+        ROOT, "target", "release", "IDV-Auto-Performer.exe")
     exe = os.path.abspath(exe)
     failures = []
     for recipe in RECIPES:
         sheet = os.path.join(SHEET_DIR, recipe["name"])
         events, key_name, bpm, n_notes = expected_events(recipe)
         print(f"=== {recipe['name']} (1={key_name}, bpm={bpm}, {n_notes} MIDI notes -> {len(events)} events)")
-        layouts = [
-            ("genshin_ignore", [], "原神/忽略黑键"),
-            ("genshin_smart", ["--mode=genshin", "--blackmode=3"], "原神/智能升降"),
-            ("idv_black", ["--mode=idv", "--idv-blackkeys"], "第五人格/15键黑键"),
-        ]
-        for layout, flags, label in layouts:
-            data = dump(exe, sheet, flags)
-            got = data["genshin"]
-            exp_keys = [expected_key(p, layout, key_name) for _, _, p in events]
-            ok = True
-            reasons = []
-            if len(got) != len(events):
+        data = dump(exe, sheet)
+        got = data["notes"]
+        exp_keys = [expected_key(p) for _, _, p in events]
+        ok = True
+        reasons = []
+        if len(got) != len(events):
+            ok = False
+            reasons.append(f"event count {len(got)} != {len(events)}")
+        for i, ((delay, time_ms, _), g) in enumerate(zip(events, got)):
+            if abs(g[0] - delay) > 1 or abs(g[1] - time_ms) > 1 or g[2] != exp_keys[i]:
                 ok = False
-                reasons.append(f"event count {len(got)} != {len(events)}")
-            for i, ((delay, time_ms, _), g) in enumerate(zip(events, got)):
-                if abs(g[0] - delay) > 1 or abs(g[1] - time_ms) > 1 or g[2] != exp_keys[i]:
-                    ok = False
-                    reasons.append(f"event#{i}: got {g} expected ({delay},{time_ms}),{exp_keys[i]}")
-                    if len(reasons) > 3:
-                        break
-            fit = sum(1 for k in exp_keys if k is not None)
-            if data["genshin_fit_count"] != fit or data["note_count"] != len(events):
-                ok = False
-                reasons.append(
-                    f"fit/count {data['genshin_fit_count']}/{data['note_count']} != {fit}/{len(events)}")
-            status = "OK" if ok else "FAIL " + "; ".join(reasons)
-            print(f"  [{label}] {data['status']} -> {status}")
-            if not ok:
-                failures.append((recipe["name"], layout, reasons))
+                reasons.append(f"event#{i}: got {g} expected ({delay},{time_ms}),{exp_keys[i]}")
+                if len(reasons) > 3:
+                    break
+        fit = sum(1 for k in exp_keys if k is not None)
+        if data["fit_count"] != fit or data["note_count"] != len(events):
+            ok = False
+            reasons.append(
+                f"fit/count {data['fit_count']}/{data['note_count']} != {fit}/{len(events)}")
+        status = "OK" if ok else "FAIL " + "; ".join(reasons)
+        print(f"  [第五人格 36 键] {data['status']} -> {status}")
+        if not ok:
+            failures.append((recipe["name"], "idv_36", reasons))
     if failures:
-        print(f"\n{len(failures)} layout check(s) FAILED")
+        print(f"\n{len(failures)} check(s) FAILED")
         sys.exit(1)
     print("\nALL CHECKS PASSED")
 

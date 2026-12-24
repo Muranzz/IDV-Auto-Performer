@@ -2,7 +2,7 @@
 //!
 //! Port of `lib/Music.ahk` (`MIDIOutputDevice` + `NotePlayer`) using the
 //! Windows `winmm` API directly. The device is optional: like the original,
-//! on systems without a MIDI output device the app still plays in Genshin,
+//! on systems without a MIDI output device the app still plays in Identity V,
 //! it just cannot "Listen".
 
 use std::collections::BTreeSet;
@@ -54,15 +54,7 @@ pub struct NotePlayer {
 impl NotePlayer {
     pub fn new() -> Self {
         let mut raw: win::HANDLE = std::ptr::null_mut();
-        let status = unsafe {
-            win::midiOutOpen(
-                &mut raw as *mut win::HANDLE,
-                0,
-                0,
-                0,
-                0,
-            )
-        };
+        let status = unsafe { win::midiOutOpen(&mut raw as *mut win::HANDLE, 0, 0, 0, 0) };
         let handle = if status == 0 && !raw.is_null() {
             let h = raw as usize;
             // `Device.SetVolume(100)`: 100% maps to 0xFFFF on both channels.
@@ -135,6 +127,25 @@ impl NotePlayer {
             let _ = t.join();
         }
         self.playing.store(false, Ordering::SeqCst);
+    }
+
+    /// Play a single short note as a startup sound effect (e.g. a chime).
+    /// Never starts timeline playback, and stays silent while a sheet
+    /// preview is already playing. The note is released by a detached
+    /// timer thread after `hold_ms`.
+    pub fn play_chime(&mut self, note: u8, instrument: u8) {
+        let Some(handle) = self.handle else {
+            return;
+        };
+        if self.is_playing() {
+            return;
+        }
+        send_program(handle, instrument);
+        send_note_on(handle, note, 90);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(450));
+            send_note_off(handle, note, 90);
+        });
     }
 }
 

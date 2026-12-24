@@ -1,23 +1,21 @@
 # Changes
 
-自动弹琴人偶
-
-Auto Piano Puppet
+IDV Auto Performer · 第五人格演奏助手
 
 ## v1.0.0
 
-- 软件统一更名为「自动弹琴人偶」，版本号 1.0.0，可执行文件更名为 `自动弹琴人偶.exe` 并写入 PE 版本信息
-- 第五人格开启 15 键黑键后，低音 7 映射为左中括号 `[`，该键单独使用扫描码发送
-- 修复长按逻辑相关的问题；修复暂停状态下关闭游戏后界面卡在「已暂停」的问题
-- 修复全局模式与非全局模式的焦点行为：非全局失焦立即停止并松开按键，全局模式切到其他窗口仍继续发送
-- 修复未映射音符连续跳过时造成的时序延迟，以及第五人格 36 键模式越界音符回退导致音高错误的问题
-- 修复过多升降号导致 MIDI 音高回绕、智能升降模式适配率统计不准确的问题
-- `.dms` 加密发布拒绝超过 65535 字节的谱面，同一秒内重复发布不再覆盖同名文件
-- 修复启动试听状态同步、更新器等待时序并增加更新包 SHA-256 完整性校验
-- 修复 UAC 被拒绝时静默退出、窗口识别/前置失败提示不准确、设置和日志写入失败无提示等问题
-- Fixed long-press logic issues; fixed playback stuck on "paused" after the game closes
-- Unified the application name as "自动弹琴人偶" and version 1.0.0 with PE version resource
-- Fixed `.dms` size overflow and same-second publish overwrite; added update archive checksum
+首个公开版本（IDV Auto Performer / 第五人格演奏助手）。
+
+- 完整的《第五人格》36 键布局（21 白键 + 15 黑键，MIDI 48–83 全半音直接映射），支持长按、和弦、连音、琶音与回退
+- 自动查找 `dwrg.exe` 窗口并演奏：`F9` 开始/停止、`F10` 暂停/继续、`F8` 停止；全局模式下切到其他窗口仍继续发送按键
+- 乐谱文件夹：递归扫描、导入、搜索、置顶收藏，支持 `.txt` 简谱与 `.dms` 加密谱面（UTF-16LE 可与原版 DoMiSo 互读）
+- 内置 MIDI 试听；启动音效开启时只播放一个短促单音
+- 设置面板：日志级别、自动更新、全局模式、非管理员模式、启动音效、关闭主窗口行为（最小化到托盘 / 直接退出），选项统一为圆角行卡片样式
+- 自定义圆角标题栏与柔和投影，可自由缩放；置顶按钮默认关闭、点击切换；顶部显示《第五人格》运行状态
+- 系统托盘：显示/隐藏随窗口状态切换，试听、打开乐谱文件夹、GitHub 主页、更新历史；单实例保护
+- 界面文字统一使用内嵌「华康POP1体W5-简体」
+- 自动更新：每日检查 GitHub Releases，下载按「直连 → 国内代理」回退并校验 SHA-256
+- First public release of IDV Auto Performer: full 36-key Identity V layout, sheet library, MIDI preview and startup chime, tray integration, embedded CJK UI font and GitHub Releases auto-update with proxy fallback
 
 ## v0.99.8
 
@@ -72,8 +70,8 @@ Auto Piano Puppet
 
 ## v0.99.0
 
-- 添加了原神国际版支持
-- Added support for Genshin Impact (International Edition)
+- 添加了多游戏支持
+- Added support for multiple games
 - 添加了日志系统
 - Added logging system
 - 添加了自动更新功能
@@ -119,8 +117,8 @@ Auto Piano Puppet
 
 - 重写了UI
 - Rewrote the UI
-- 原神特别版初版，附带自动演奏功能
-- first version of Genshin Special Edition with auto-play function
+- 特别版初版，附带自动演奏功能
+- first special edition with auto-play function
 
 ## v0.1a Alpha 
 

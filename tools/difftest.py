@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Differential test: Rust `自动弹琴人偶.exe --dump` vs reference_parser.py.
+"""Differential test: Rust `IDV-Auto-Performer.exe --dump` vs reference_parser.py.
 
 Usage:
-  python tools/difftest.py [--exe target/debug/自动弹琴人偶.exe] [--fuzz 300]
+  python tools/difftest.py [--exe target/debug/IDV-Auto-Performer.exe] [--fuzz 300]
 
 Compares parsed output for every bundled sheet plus randomly generated
 sheets (commands, notes, chords, multiplets, arpeggios, rollback).
@@ -40,15 +40,15 @@ def compare(rust, py):
         errors.append(f"beats rust={rust['beats']} py={py['beats']}")
     if rust['note_count'] != py['note_count']:
         errors.append(f"note_count rust={rust['note_count']} py={py['note_count']}")
-    if rust['genshin_fit_count'] != py['genshin_fit_count']:
-        errors.append(f"fit rust={rust['genshin_fit_count']} py={py['genshin_fit_count']}")
-    if rust['genshin'] != py['genshin']:
-        for i, (a, b) in enumerate(zip(rust['genshin'], py['genshin'])):
+    if rust['fit_count'] != py['fit_count']:
+        errors.append(f"fit rust={rust['fit_count']} py={py['fit_count']}")
+    if rust['notes'] != py['notes']:
+        for i, (a, b) in enumerate(zip(rust['notes'], py['notes'])):
             if a != b:
-                errors.append(f"genshin[{i}] rust={a} py={b}")
+                errors.append(f"notes[{i}] rust={a} py={b}")
                 break
-        if len(rust['genshin']) != len(py['genshin']):
-            errors.append(f"genshin len rust={len(rust['genshin'])} py={len(py['genshin'])}")
+        if len(rust['notes']) != len(py['notes']):
+            errors.append(f"notes len rust={len(rust['notes'])} py={len(py['notes'])}")
     if rust['midi'] != py['midi']:
         keys = sorted(set(rust['midi']) | set(py['midi']), key=int)
         for k in keys:
@@ -105,7 +105,7 @@ def rand_note(rng, allow_arp=True):
 
 
 def main():
-    exe = os.path.join(ROOT, 'target', 'debug', '自动弹琴人偶.exe')
+    exe = os.path.join(ROOT, 'target', 'debug', 'IDV-Auto-Performer.exe')
     fuzz = 300
     args = sys.argv[1:]
     i = 0
@@ -142,7 +142,7 @@ def main():
             failures += 1
             print(f'FAIL {os.path.relpath(path, ROOT)}: {errs[:3]}')
         else:
-            print(f'ok   {os.path.relpath(path, ROOT)}: beats={py["beats"]} notes={py["note_count"]} fit={py["genshin_fit_count"]}')
+            print(f'ok   {os.path.relpath(path, ROOT)}: beats={py["beats"]} notes={py["note_count"]} fit={py["fit_count"]}')
 
     rng = random.Random(20261224)
     skipped = 0

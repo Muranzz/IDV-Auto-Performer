@@ -1,16 +1,15 @@
-//! Application metadata, ported 1:1 from the original `meta.ahk`.
+//! Application metadata: display names, version and release file names.
 
 #[allow(dead_code)]
-pub const NAME_EN: &str = "Auto Piano Puppet";
-pub const NAME_ZH: &str = "自动弹琴人偶";
+pub const NAME_EN: &str = "IDV Auto Performer";
+pub const NAME_ZH: &str = "第五人格演奏助手";
 pub const VERSION: &str = "1.0.0";
 pub const VERSION_FILENAME: &str = "version.txt";
-pub const BINARY_FILENAME: &str = "自动弹琴人偶.exe";
-pub const DOWNLOAD_FILENAME: &str = "AutoPianoPuppet.zip";
-pub const CHECKSUM_FILENAME: &str = "AutoPianoPuppet.zip.sha256";
+/// The built executable's file name; the updater restarts this same name.
+pub const BINARY_FILENAME: &str = "IDV-Auto-Performer.exe";
+/// Asset names the updater expects on a GitHub Release.
+pub const DOWNLOAD_FILENAME: &str = "IdentityVPerformanceAssistant.zip";
+pub const CHECKSUM_FILENAME: &str = "IdentityVPerformanceAssistant.zip.sha256";
 
-/// Upstream project page kept for attribution / source reference.
-/// This fork has no public release feed configured by default; users who
-/// publish a feed can set `[update] feed=<base-url>/` in `setting.ini`.
-pub const GITHUB_PAGE: &str = "https://github.com/Nigh/DoMiSo-Universal";
-pub const DONATE_PAGE: &str = "https://ko-fi.com/xianii";
+/// Public project repository, opened from the tray menu.
+pub const GITHUB_PAGE: &str = "https://github.com/Muranzz/IDV-Auto-Performer";

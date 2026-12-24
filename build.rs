@@ -58,7 +58,9 @@ fn find_sdk_includes() -> Vec<PathBuf> {
     if let Ok(sdk) = std::env::var("WindowsSdkDir") {
         roots.push(Path::new(&sdk).join("Include"));
     }
-    roots.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Include"));
+    roots.push(PathBuf::from(
+        r"C:\Program Files (x86)\Windows Kits\10\Include",
+    ));
     roots.push(PathBuf::from(r"C:\Program Files\Windows Kits\10\Include"));
     for root in roots {
         if let Ok(entries) = std::fs::read_dir(&root) {
@@ -76,12 +78,28 @@ fn find_sdk_includes() -> Vec<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
     let v = version_tuple(&version);
-    let name = "自动弹琴人偶";
+    let name = "第五人格演奏助手";
+
+    // Embed the application icon into the PE resources so Explorer, the
+    // taskbar and shortcuts show it (the runtime window/tray icon is loaded
+    // from the same `assets/icon.ico`).
+    let icon_line = std::env::current_dir()
+        .ok()
+        .map(|d| d.join("assets").join("icon.ico"))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            format!(
+                "1 ICON \"{}\"\n",
+                p.display().to_string().replace('\\', "\\\\")
+            )
+        })
+        .unwrap_or_default();
 
     let rc_source = format!(
-        r#"#include <winres.h>
+        r#"{icon_line}#include <winres.h>
 
 1 VERSIONINFO
 FILEVERSION {a},{b},{c},{d}
@@ -99,8 +117,8 @@ BEGIN
             VALUE "CompanyName", "{name}"
             VALUE "FileDescription", "{name}"
             VALUE "FileVersion", "{version}"
-            VALUE "InternalName", "{name}"
-            VALUE "OriginalFilename", "{name}.exe"
+            VALUE "InternalName", "{bin}"
+            VALUE "OriginalFilename", "{bin}.exe"
             VALUE "ProductName", "{name}"
             VALUE "ProductVersion", "{version}"
         END
@@ -116,6 +134,7 @@ END
         c = v[2],
         d = v[3],
         name = name,
+        bin = "IDV-Auto-Performer",
         version = version,
     );
 

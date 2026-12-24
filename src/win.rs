@@ -99,6 +99,15 @@ extern "system" {
     pub fn GetLocalTime(time: *mut SystemTime);
     pub fn Sleep(ms: DWORD);
     pub fn WaitForSingleObject(handle: HANDLE, ms: DWORD) -> DWORD;
+    pub fn CreateMutexW(attr: *mut c_void, initial_owner: BOOL, name: LPCWSTR) -> HANDLE;
+    pub fn CreateEventW(
+        attr: *mut c_void,
+        manual_reset: BOOL,
+        initial_state: BOOL,
+        name: LPCWSTR,
+    ) -> HANDLE;
+    pub fn SetEvent(handle: HANDLE) -> BOOL;
+    pub fn GetLastError() -> DWORD;
 }
 
 #[link(name = "user32")]
@@ -117,9 +126,11 @@ extern "system" {
     pub fn SendInput(count: UINT, inputs: *const Input, size: i32) -> UINT;
     pub fn GetWindow(hwnd: HWND, cmd: UINT) -> HWND;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    pub fn GetWindowTextW(hwnd: HWND, text: LPWSTR, max_count: i32) -> i32;
     pub fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
     pub fn ShowWindow(hwnd: HWND, show_cmd: i32) -> BOOL;
     pub fn IsIconic(hwnd: HWND) -> BOOL;
+    pub fn PostMessageW(hwnd: HWND, msg: UINT, wparam: usize, lparam: isize) -> BOOL;
     pub fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, flags: UINT) -> i32;
 }
 
@@ -228,7 +239,7 @@ unsafe fn from_wide_buf(buf: &[u16]) -> String {
 }
 
 pub fn current_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Domiso-Genshin.exe"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("IDV-Auto-Performer.exe"))
 }
 
 pub fn is_admin() -> bool {
@@ -275,7 +286,14 @@ pub fn open_url(url: &str) {
     let verb = to_wide("open");
     let file = to_wide(url);
     unsafe {
-        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
     }
 }
 
@@ -406,7 +424,8 @@ fn window_area(hwnd: HWND) -> i64 {
 /// and the largest client area instead of blindly taking the first match.
 pub fn find_window_by_exe(exe_names: &[&str]) -> Option<HWND> {
     let windows = collect_visible_windows();
-    let mut cache: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
+    let mut cache: std::collections::HashMap<u32, Option<String>> =
+        std::collections::HashMap::new();
     let mut best: Option<(HWND, (bool, bool, i64))> = None;
     for hwnd in windows {
         let pid = window_pid(hwnd);
@@ -414,16 +433,13 @@ pub fn find_window_by_exe(exe_names: &[&str]) -> Option<HWND> {
             continue;
         }
         let name = cache.entry(pid).or_insert_with(|| {
-            process_exe_name(pid).map(|p| {
-                p.rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&p)
-                    .to_string()
-            })
+            process_exe_name(pid).map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string())
         });
         if let Some(name) = name {
             if exe_names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-                let owned = unsafe { GetWindow(hwnd, 4 /* GW_OWNER */) != 0 };
+                let owned = unsafe {
+                    GetWindow(hwnd, 4 /* GW_OWNER */) != 0
+                };
                 let has_title = unsafe { GetWindowTextLengthW(hwnd) > 0 };
                 let score = (!owned, has_title, window_area(hwnd));
                 if best.map_or(true, |(_, current)| score > current) {
@@ -439,13 +455,160 @@ pub fn window_exists(hwnd: HWND) -> bool {
     hwnd != 0 && unsafe { IsWindow(hwnd) != 0 }
 }
 
+/// Locate this process's own main window, including while it is hidden in the
+/// notification area. Used to wake the eframe UI loop from tray events.
+pub fn find_own_main_window() -> Option<HWND> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: isize) -> BOOL {
+        let found = &mut *(lparam as *mut Option<HWND>);
+        if window_pid(hwnd) != GetCurrentProcessId() {
+            return 1;
+        }
+        // Match the exact window title so OpenGL/pbuffer/IME helper windows
+        // (which may also be large and carry a title) are never picked.
+        let mut title = [0u16; 128];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let text = from_wide_buf(&title[..len as usize]);
+        if text != crate::meta::NAME_ZH {
+            return 1;
+        }
+        *found = Some(hwnd);
+        0
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut found as *mut _ as isize);
+    }
+    found
+}
+
+/// Find any top-level window with the exact title (used as a fallback to
+/// surface an already-running instance of the app).
+pub fn find_window_by_title(wanted: &str) -> Option<HWND> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: isize) -> BOOL {
+        let (wanted, found) = &mut *(lparam as *mut (&str, Option<HWND>));
+        let mut title = [0u16; 128];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let text = from_wide_buf(&title[..len as usize]);
+        if text != *wanted {
+            return 1;
+        }
+        *found = Some(hwnd);
+        0
+    }
+    let mut ctx: (&str, Option<HWND>) = (wanted, None);
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut _ as isize);
+    }
+    ctx.1
+}
+
+// ---------------------------------------------------------------------------
+// Single-instance guard
+// ---------------------------------------------------------------------------
+
+const ERROR_ALREADY_EXISTS: DWORD = 183;
+
+/// Keeps the single-instance mutex + activation event alive for the lifetime
+/// of the process. Dropping it releases both handles.
+pub struct SingleInstanceGuard {
+    mutex: HANDLE,
+    activate_event: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Raw handle of the auto-reset activation event (0 if unavailable).
+    pub fn activation_handle(&self) -> isize {
+        self.activate_event as isize
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.activate_event.is_null() {
+                CloseHandle(self.activate_event);
+            }
+            if !self.mutex.is_null() {
+                CloseHandle(self.mutex);
+            }
+        }
+    }
+}
+
+/// Only one instance may run per Windows session. The first instance gets
+/// `Some(guard)`; any later launch asks the running instance to surface its
+/// main window (even if it is hidden in the tray) and gets `None`, so no
+/// second main window or tray icon can ever appear.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let mutex_name = to_wide("Local\\IDV_Auto_Performer_SingleInstance");
+    let event_name = to_wide("Local\\IDV_Auto_Performer_Activate");
+    unsafe {
+        let mutex = CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
+        let already_running = !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
+        if already_running {
+            CloseHandle(mutex);
+            let ev = CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+            } else if let Some(hwnd) = find_window_by_title(crate::meta::NAME_ZH) {
+                // Different integrity level / unexpected ACL: surface directly.
+                let _ = ShowWindow(hwnd, 5); // SW_SHOW
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return None;
+        }
+        if mutex.is_null() {
+            // Could not create the guard for an unexpected reason; never block
+            // startup because of it.
+            return Some(SingleInstanceGuard {
+                mutex: std::ptr::null_mut(),
+                activate_event: std::ptr::null_mut(),
+            });
+        }
+        let ev = CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr());
+        Some(SingleInstanceGuard {
+            mutex,
+            activate_event: ev,
+        })
+    }
+}
+
+/// Block until a later launch signals the activation event. Returns false if
+/// the handle is unusable or waiting failed.
+pub fn wait_for_activation_request(event: isize) -> bool {
+    if event == 0 {
+        return false;
+    }
+    let r = unsafe { WaitForSingleObject(event as HANDLE, u32::MAX) };
+    r == 0
+}
+
+/// Post a synthetic `WM_PAINT` to the main window. Winit turns `WM_PAINT`
+/// into `RedrawRequested`, which makes eframe run `App::update` even when the
+/// window is hidden (Windows never delivers `WM_PAINT` to hidden windows on
+/// its own, so ordinary repaint requests stall while hidden in the tray).
+pub fn post_paint_wake(hwnd: HWND) {
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd, 0x000F /* WM_PAINT */, 0, 0);
+        }
+    }
+}
+
 /// Send a key press/release through `SendInput` with both virtual key and
 /// scan code (matches AHK's Event send mode closely enough for game input).
 pub fn send_key_vk(vk: u8, down: bool) {
     unsafe {
         let scan = MapVirtualKeyW(vk as u32, 0) as u16;
         let flags = if down { 0 } else { 0x0002 }; // KEYEVENTF_KEYUP
-        let mut inputs = vec![Input {
+        let mut inputs = [Input {
             r#type: 1, // INPUT_KEYBOARD
             u: InputUnion {
                 ki: KeybdInput {
@@ -484,10 +647,8 @@ pub fn is_key_down(vk: i32) -> bool {
 fn parse_http_url(url: &str) -> Option<(bool, String, String)> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
     } else {
-        return None;
+        (false, url.strip_prefix("http://")?)
     };
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -496,100 +657,202 @@ fn parse_http_url(url: &str) -> Option<(bool, String, String)> {
     Some((secure, host.to_string(), path.to_string()))
 }
 
-/// Blocking HTTP(S) GET implemented with WinHTTP.
-/// Returns the body bytes; non-200 responses are reported as errors.
-pub fn http_get(url: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
-    let (secure, host, path) = parse_http_url(url).ok_or_else(|| format!("网址格式无效：{url}"))?;
-    unsafe {
-        let agent = to_wide("Domiso/0.99");
-        let session = WinHttpOpen(agent.as_ptr(), 4 /* AUTOMATIC_PROXY */, std::ptr::null(), std::ptr::null(), 0);
-        let session = if session.is_null() {
-            WinHttpOpen(agent.as_ptr(), 0 /* DEFAULT_PROXY */, std::ptr::null(), std::ptr::null(), 0)
-        } else {
-            session
-        };
-        if session.is_null() {
-            return Err("初始化网络会话失败".into());
-        }
-        let result = (|| -> Result<Vec<u8>, String> {
-            WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-            let host_w = to_wide(&host);
-            let port = if secure { 443 } else { 80 };
-            let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
-            if connect.is_null() {
-                return Err("连接更新服务器失败".into());
-            }
-            let verb_w = to_wide("GET");
-            let path_w = to_wide(&path);
-            let flags = if secure { 0x0080_0000 } else { 0 };
-            let request = WinHttpOpenRequest(
-                connect,
-                verb_w.as_ptr(),
-                path_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                flags,
-            );
-            if request.is_null() {
-                WinHttpCloseHandle(connect);
-                return Err("创建下载请求失败".into());
-            }
-            let out = (|| -> Result<Vec<u8>, String> {
-                if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
-                    return Err("发送下载请求失败".into());
-                }
-                if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
-                    return Err("接收服务器响应失败".into());
-                }
-                // HTTP status code
-                let mut status: u32 = 0;
-                let mut len = std::mem::size_of::<u32>() as u32;
-                let ok = WinHttpQueryHeaders(
-                    request,
-                    19 | 0x2000_0000, // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
-                    std::ptr::null(),
-                    &mut status as *mut u32 as *mut c_void,
-                    &mut len,
-                    std::ptr::null_mut(),
-                );
-                if ok != 0 && status != 200 {
-                    return Err(format!("服务器返回状态码 {status}"));
-                }
-                let mut body = Vec::new();
-                loop {
-                    let mut available: u32 = 0;
-                    if WinHttpQueryDataAvailable(request, &mut available) == 0 {
-                        return Err("读取下载数据失败".into());
-                    }
-                    if available == 0 {
-                        break;
-                    }
-                    let mut buf = vec![0u8; available.min(64 * 1024) as usize];
-                    let mut read: u32 = 0;
-                    if WinHttpReadData(
-                        request,
-                        buf.as_mut_ptr() as *mut c_void,
-                        buf.len() as u32,
-                        &mut read,
-                    ) == 0
-                    {
-                        return Err("读取响应内容失败".into());
-                    }
-                    if read == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&buf[..read as usize]);
-                }
-                Ok(body)
-            })();
-            WinHttpCloseHandle(request);
-            WinHttpCloseHandle(connect);
-            out
-        })();
-        WinHttpCloseHandle(session);
-        result
+/// Resolve an HTTP `Location` header against the request URL that produced it.
+fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
     }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Some(location.to_string());
+    }
+    let scheme = if current.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if let Some(rest) = location.strip_prefix("//") {
+        return Some(format!("{scheme}://{rest}"));
+    }
+    let rest = current
+        .strip_prefix("https://")
+        .or_else(|| current.strip_prefix("http://"))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    if location.starts_with('/') {
+        return Some(format!("{scheme}://{host}{location}"));
+    }
+    let path = &rest[host.len()..];
+    let dir = match path.rfind('/') {
+        Some(i) => &path[..=i],
+        None => "/",
+    };
+    Some(format!("{scheme}://{host}{dir}{location}"))
+}
+
+/// Query a single response header (e.g. `Location`) as text.
+unsafe fn query_response_header(request: HANDLE, name: &str) -> Option<String> {
+    const WINHTTP_QUERY_CUSTOM: DWORD = 0xFFFF;
+    let name_w = to_wide(name);
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * std::mem::size_of::<u16>()) as DWORD;
+    let ok = WinHttpQueryHeaders(
+        request,
+        WINHTTP_QUERY_CUSTOM,
+        name_w.as_ptr(),
+        buf.as_mut_ptr() as *mut c_void,
+        &mut len,
+        std::ptr::null_mut(),
+    );
+    if ok == 0 {
+        return None;
+    }
+    let units = (len as usize / std::mem::size_of::<u16>()).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..units]);
+    Some(text.trim_matches('\0').trim().to_string())
+}
+
+/// Perform one HTTP(S) GET hop. Returns `(status, location, body)`; the body
+/// is only read for `200 OK` responses.
+unsafe fn http_get_once(
+    url: &str,
+    timeout_ms: i32,
+) -> Result<(u32, Option<String>, Vec<u8>), String> {
+    const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+
+    let (secure, host, path) = parse_http_url(url).ok_or_else(|| format!("网址格式无效：{url}"))?;
+    let agent = to_wide("IdentityVAssistant/1.1");
+    let session = WinHttpOpen(
+        agent.as_ptr(),
+        4, /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY */
+        std::ptr::null(),
+        std::ptr::null(),
+        0,
+    );
+    let session = if session.is_null() {
+        WinHttpOpen(
+            agent.as_ptr(),
+            0, /* WINHTTP_ACCESS_TYPE_DEFAULT_PROXY */
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    } else {
+        session
+    };
+    if session.is_null() {
+        return Err("初始化网络会话失败".into());
+    }
+    let result = (|| -> Result<(u32, Option<String>, Vec<u8>), String> {
+        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        let host_w = to_wide(&host);
+        let port = if secure { 443 } else { 80 };
+        let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
+        if connect.is_null() {
+            return Err("连接更新服务器失败".into());
+        }
+        let verb_w = to_wide("GET");
+        let path_w = to_wide(&path);
+        let flags = if secure { 0x0080_0000 } else { 0 };
+        let request = WinHttpOpenRequest(
+            connect,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            return Err("创建下载请求失败".into());
+        }
+        let out = (|| -> Result<(u32, Option<String>, Vec<u8>), String> {
+            if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
+                return Err("发送下载请求失败".into());
+            }
+            if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+                return Err("接收服务器响应失败".into());
+            }
+            // HTTP status code
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let ok = WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                status = 200;
+            }
+            if status != 200 {
+                let location = query_response_header(request, "Location");
+                return Ok((status, location, Vec::new()));
+            }
+            let mut body = Vec::new();
+            loop {
+                let mut available: u32 = 0;
+                if WinHttpQueryDataAvailable(request, &mut available) == 0 {
+                    return Err("读取下载数据失败".into());
+                }
+                if available == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; available.min(64 * 1024) as usize];
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    request,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut read,
+                ) == 0
+                {
+                    return Err("读取响应内容失败".into());
+                }
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..read as usize]);
+            }
+            Ok((status, None, body))
+        })();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        out
+    })();
+    WinHttpCloseHandle(session);
+    result
+}
+
+/// Blocking HTTP(S) GET implemented with WinHTTP. Returns the body bytes;
+/// redirects (301/302/303/307/308) are followed up to 5 times and non-200
+/// responses are reported as errors.
+pub fn http_get(url: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
+    let mut current = url.to_string();
+    for _hop in 0..6 {
+        let (status, location, body) = unsafe { http_get_once(&current, timeout_ms) }?;
+        if status == 200 {
+            return Ok(body);
+        }
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(next) = location
+                .as_deref()
+                .and_then(|loc| resolve_redirect_url(&current, loc))
+            {
+                current = next;
+                continue;
+            }
+            return Err(format!("重定向缺少有效地址（状态码 {status}）"));
+        }
+        return Err(format!("服务器返回状态码 {status}"));
+    }
+    Err("重定向次数过多".to_string())
 }
 
 #[cfg(test)]
@@ -607,5 +870,32 @@ mod tests {
             Some((false, "example.com".into(), "/".into()))
         );
         assert_eq!(parse_http_url("ftp://x"), None);
+    }
+
+    #[test]
+    fn redirect_location_resolution() {
+        // Absolute URL is kept as-is.
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/o/r/releases/download/v1/a.zip",
+                "https://objects.githubusercontent.com/x/y?sig=1"
+            ),
+            Some("https://objects.githubusercontent.com/x/y?sig=1".into())
+        );
+        // Scheme-relative and root-relative paths reuse the original scheme/host.
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "//cdn.example.com/c"),
+            Some("https://cdn.example.com/c".into())
+        );
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "/new/path"),
+            Some("https://github.com/new/path".into())
+        );
+        // Relative path resolves against the current directory.
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/c.zip", "d.zip"),
+            Some("https://example.com/a/b/d.zip".into())
+        );
+        assert_eq!(resolve_redirect_url("https://example.com/a", ""), None);
     }
 }

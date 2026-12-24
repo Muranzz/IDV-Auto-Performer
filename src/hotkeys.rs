@@ -4,8 +4,8 @@
 //! Rather than registering hotkeys with the window message loop, a small
 //! background thread polls `GetAsyncKeyState` and emits rising-edge events.
 
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 const VK_F8: i32 = 0x77;

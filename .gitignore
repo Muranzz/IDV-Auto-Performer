@@ -1,8 +1,17 @@
+# Build output
 /target/
-/setting.ini
+/dist/
+/*.exe
+/*.zip
+/*.sha256
 /version.txt
-/*.log
-/DoMiSoCipher_*.dms
-/AutoPianoPuppet.zip
-/AutoPianoPuppet.zip
 
+# Local runtime data (settings, logs, sheet library created at runtime)
+/setting.ini
+/*.log
+/乐谱/
+/IDVCipher_*.dms
+
+# Python caches
+__pycache__/
+*.pyc

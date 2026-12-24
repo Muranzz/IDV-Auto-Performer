@@ -1,14 +1,17 @@
 //! Auto-update + self-update helper.
 //!
-//! Port of `update.ahk` / `updater.c`:
-//! * once per day, fetch `version.txt` from the configured feed(s) in
-//!   `setting.ini` `[update] feed=...` (semicolon-separated base URLs);
+//! Port of `update.ahk` / `updater.c`, extended with GitHub Releases:
+//! * once per day, check for a newer version — by default from the public
+//!   GitHub Releases API (`/releases/latest`), or from the semicolon-separated
+//!   `setting.ini` `[update] feed=...` base URLs when configured;
 //! * ask the user before downloading when a newer semantic version exists;
-//! * download `AutoPianoPuppet.zip`, verify its SHA-256 sidecar
-//!   (`AutoPianoPuppet.zip.sha256`), then run the same executable in updater
-//!   mode (`___ORIGIN_ME___`) from a temporary copy: wait for the parent to
-//!   exit, extract the zip over the install directory, start the new binary
-//!   and delete the temporary helper.
+//! * download `IdentityVPerformanceAssistant.zip` — for GitHub releases the
+//!   download tries a direct connection first and then falls back to the
+//!   community proxy prefixes in order — verify its SHA-256 (the asset digest
+//!   from the GitHub API, or the `.sha256` sidecar), then run the same
+//!   executable in updater mode (`___ORIGIN_ME___`) from a temporary copy:
+//!   wait for the parent to exit, extract the zip over the install directory,
+//!   start the new binary and delete the temporary helper.
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,13 +23,120 @@ use crate::win;
 
 const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
 
+/// GitHub repository hosting the public releases of this app.
+pub const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/Muranzz/IDV-Auto-Performer/releases/latest";
+
+/// Community GitHub download mirrors. They are tried in order after a direct
+/// download fails, so a throttled or blocked GitHub connection can still
+/// fetch the release archive. A `[update] proxy=...` entry in `setting.ini`
+/// (semicolon separated) replaces this list.
+pub const DEFAULT_GITHUB_PROXIES: [&str; 5] = [
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://ghproxy.imciel.com/",
+    "https://fastgit.cc/",
+    "https://xsadwsd.kdns.fr/",
+];
+
+/// Where an available update should be downloaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateSource {
+    /// Manifest-style feed: `<base>/version.txt`, `<base>/<zip>` and
+    /// `<base>/<zip>.sha256`.
+    Feed { base_url: String },
+    /// GitHub Release: the zip asset is tried directly first and then via
+    /// each proxy prefix in `proxies`. `sha256` comes from the GitHub API
+    /// asset digest when present; otherwise the `.sha256` asset is fetched.
+    GitHub {
+        zip_url: String,
+        sha256: Option<String>,
+        sha256_url: Option<String>,
+        proxies: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
-    Available { version: String, base_url: String },
+    Available {
+        version: String,
+        source: UpdateSource,
+    },
     UpToDate,
     Failed,
     DownloadReady,
     DownloadFailed(String),
+}
+
+/// A single asset of a GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+}
+
+/// The parts of a GitHub release this updater needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubRelease {
+    pub version: String,
+    pub zip: ReleaseAsset,
+    pub sha256_asset_url: Option<String>,
+}
+
+fn normalize_version(tag: &str) -> String {
+    let t = tag.trim();
+    t.strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t)
+        .to_string()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse the JSON returned by GitHub's `releases/latest` endpoint. Returns
+/// `None` unless the release carries a valid version tag and the update zip
+/// asset.
+pub fn parse_github_release(json: &str) -> Option<GitHubRelease> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = root.get("tag_name")?.as_str()?;
+    let version = normalize_version(tag);
+    parse_version(&version)?;
+    let assets = root.get("assets")?.as_array()?;
+    let mut zip: Option<ReleaseAsset> = None;
+    let mut sha256_asset_url: Option<String> = None;
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if url.is_empty() {
+            continue;
+        }
+        if name == meta::DOWNLOAD_FILENAME {
+            let digest = asset
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| is_sha256_hex(s));
+            zip = Some(ReleaseAsset {
+                name: name.to_string(),
+                url: url.to_string(),
+                sha256: digest,
+            });
+        } else if name == meta::CHECKSUM_FILENAME {
+            sha256_asset_url = Some(url.to_string());
+        }
+    }
+    Some(GitHubRelease {
+        version,
+        zip: zip?,
+        sha256_asset_url,
+    })
 }
 
 pub fn today_mmdd() -> String {
@@ -52,9 +162,9 @@ fn is_newer(remote: &str, current: &str) -> bool {
     }
 }
 
-/// Split `[update] feed` into normalized base URLs. Each entry is trimmed
-/// and guaranteed to end with `/`.
-pub fn parse_feeds(raw: &str) -> Vec<String> {
+/// Split a semicolon-separated base URL list into normalized entries, each
+/// guaranteed to end with `/`.
+fn parse_base_urls(raw: &str) -> Vec<String> {
     raw.split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -66,6 +176,26 @@ pub fn parse_feeds(raw: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Split `[update] feed` into normalized base URLs. Each entry is trimmed
+/// and guaranteed to end with `/`.
+pub fn parse_feeds(raw: &str) -> Vec<String> {
+    parse_base_urls(raw)
+}
+
+/// Split `[update] proxy` into normalized proxy prefixes.
+pub fn parse_proxies(raw: &str) -> Vec<String> {
+    parse_base_urls(raw)
+}
+
+/// Candidate download URLs for `url`: the direct GitHub URL first, then each
+/// proxy prefix (`<prefix><url>`).
+pub fn proxy_routes_for(url: &str, proxies: &[String]) -> Vec<String> {
+    let mut routes = Vec::with_capacity(proxies.len() + 1);
+    routes.push(url.to_string());
+    routes.extend(proxies.iter().map(|p| format!("{p}{url}")));
+    routes
 }
 
 /// Parse a SHA-256 sidecar file (`<hex>  filename` is also accepted).
@@ -167,11 +297,7 @@ fn mark_checked(ini_path: &Path) {
 
 /// Spawn the background update check (no-op in non-admin builds is not
 /// required; the check itself never needs elevation).
-pub fn check_in_background(
-    settings: Settings,
-    ini_path: PathBuf,
-    tx: Sender<UpdateEvent>,
-) {
+pub fn check_in_background(settings: Settings, ini_path: PathBuf, tx: Sender<UpdateEvent>) {
     std::thread::spawn(move || {
         let today = today_mmdd();
         if !settings.auto_update {
@@ -186,45 +312,166 @@ pub fn check_in_background(
         }
         crate::logging::write("正在检查更新", 0);
 
+        // A manually configured feed takes precedence over GitHub Releases.
         let feeds = parse_feeds(&settings.update_feed);
-        if feeds.is_empty() {
-            crate::logging::write(
-                "未配置更新源（setting.ini 的 [update] feed），跳过自动更新检查",
-                0,
-            );
-            mark_checked(&ini_path);
-            let _ = tx.send(UpdateEvent::UpToDate);
+        if !feeds.is_empty() {
+            check_feeds(&feeds, &ini_path, &tx);
             return;
         }
-
-        for (idx, base) in feeds.iter().enumerate() {
-            let url = format!("{base}{}", meta::VERSION_FILENAME);
-            match win::http_get(&url, 10_000) {
-                Ok(body) => {
-                    let remote = String::from_utf8_lossy(&body).trim().to_string();
-                    crate::logging::write(&format!("更新请求成功，最新版本={remote}"), 1);
-                    if is_newer(&remote, meta::VERSION) {
-                        let _ = tx.send(UpdateEvent::Available {
-                            version: remote,
-                            base_url: base.clone(),
-                        });
-                    } else {
-                        mark_checked(&ini_path);
-                        let _ = tx.send(UpdateEvent::UpToDate);
-                    }
-                    return;
-                }
-                Err(e) => {
-                    crate::logging::write(&format!("更新源 {} 请求失败：{e}", idx + 1), 1);
-                }
-            }
-        }
-        let _ = tx.send(UpdateEvent::Failed);
+        check_github_release(&settings, &ini_path, &tx);
     });
 }
 
+fn check_feeds(feeds: &[String], ini_path: &Path, tx: &Sender<UpdateEvent>) {
+    for (idx, base) in feeds.iter().enumerate() {
+        let url = format!("{base}{}", meta::VERSION_FILENAME);
+        match win::http_get(&url, 10_000) {
+            Ok(body) => {
+                let remote = String::from_utf8_lossy(&body).trim().to_string();
+                crate::logging::write(&format!("更新请求成功，最新版本={remote}"), 1);
+                if is_newer(&remote, meta::VERSION) {
+                    let _ = tx.send(UpdateEvent::Available {
+                        version: remote,
+                        source: UpdateSource::Feed {
+                            base_url: base.clone(),
+                        },
+                    });
+                } else {
+                    mark_checked(ini_path);
+                    let _ = tx.send(UpdateEvent::UpToDate);
+                }
+                return;
+            }
+            Err(e) => {
+                crate::logging::write(&format!("更新源 {} 请求失败：{e}", idx + 1), 1);
+            }
+        }
+    }
+    let _ = tx.send(UpdateEvent::Failed);
+}
+
+/// Check the public GitHub repository's latest release.
+fn check_github_release(settings: &Settings, ini_path: &Path, tx: &Sender<UpdateEvent>) {
+    crate::logging::write("正在从 GitHub Releases 检查更新", 0);
+    let body = match win::http_get(GITHUB_LATEST_RELEASE_API, 15_000) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.contains("404") {
+                // The repository exists but no release has been published yet.
+                crate::logging::write("GitHub 仓库尚未发布任何 Release，跳过更新检查", 0);
+                mark_checked(ini_path);
+                let _ = tx.send(UpdateEvent::UpToDate);
+            } else {
+                crate::logging::write(&format!("GitHub Releases 请求失败：{e}"), 1);
+                let _ = tx.send(UpdateEvent::Failed);
+            }
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let Some(release) = parse_github_release(&text) else {
+        crate::logging::write("GitHub Releases 响应无法解析或缺少更新包附件", 1);
+        let _ = tx.send(UpdateEvent::Failed);
+        return;
+    };
+    crate::logging::write(&format!("GitHub Releases 最新版本={}", release.version), 1);
+    if !is_newer(&release.version, meta::VERSION) {
+        mark_checked(ini_path);
+        let _ = tx.send(UpdateEvent::UpToDate);
+        return;
+    }
+    let proxies: Vec<String> = if settings.update_proxy.trim().is_empty() {
+        DEFAULT_GITHUB_PROXIES
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        parse_proxies(&settings.update_proxy)
+    };
+    let _ = tx.send(UpdateEvent::Available {
+        version: release.version,
+        source: UpdateSource::GitHub {
+            zip_url: release.zip.url,
+            sha256: release.zip.sha256,
+            sha256_url: release.sha256_asset_url,
+            proxies,
+        },
+    });
+}
+
+/// Candidate URLs for the update archive: a direct URL first, then proxies.
+fn download_routes(source: &UpdateSource) -> Vec<String> {
+    match source {
+        UpdateSource::Feed { base_url } => {
+            vec![format!("{base_url}{}", meta::DOWNLOAD_FILENAME)]
+        }
+        UpdateSource::GitHub {
+            zip_url, proxies, ..
+        } => proxy_routes_for(zip_url, proxies),
+    }
+}
+
+/// Resolve the expected SHA-256 of the update archive.
+///
+/// Prefers the digest embedded in the GitHub Release API response; otherwise
+/// fetches the small `.sha256` sidecar (direct URL first, then proxies).
+fn resolve_expected_sha256(source: &UpdateSource) -> Result<String, String> {
+    let checksum_routes: Vec<String> = match source {
+        UpdateSource::Feed { base_url } => {
+            vec![format!("{base_url}{}", meta::CHECKSUM_FILENAME)]
+        }
+        UpdateSource::GitHub {
+            sha256,
+            sha256_url,
+            proxies,
+            ..
+        } => {
+            if let Some(hash) = sha256 {
+                if is_sha256_hex(hash) {
+                    return Ok(hash.clone());
+                }
+            }
+            match sha256_url {
+                Some(url) => proxy_routes_for(url, proxies),
+                None => {
+                    return Err(
+                        "GitHub Release 未提供更新包校验值（缺少 digest 与 .sha256 附件）"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for (i, url) in checksum_routes.iter().enumerate() {
+        match win::http_get(url, 30_000) {
+            Ok(body) => match parse_sha256_text(&String::from_utf8_lossy(&body)) {
+                Some(v) => {
+                    if i > 0 {
+                        crate::logging::write(&format!("校验文件通过备用线路 {} 获取", i), 1);
+                    }
+                    return Ok(v);
+                }
+                None => errors.push(format!("线路 {} 校验文件格式无效", i + 1)),
+            },
+            Err(e) => errors.push(format!("线路 {} 获取校验文件失败：{e}", i + 1)),
+        }
+    }
+    Err(format!("无法获取更新包校验文件：{}", errors.join("；")))
+}
+
+fn route_label(index: usize, source: &UpdateSource) -> String {
+    if index == 0 {
+        return match source {
+            UpdateSource::GitHub { .. } => "GitHub 直连".to_string(),
+            UpdateSource::Feed { .. } => "更新源".to_string(),
+        };
+    }
+    format!("代理线路 {index}")
+}
+
 /// Download the release zip and launch the temporary updater helper.
-pub fn download_in_background(base_url: String, ini_path: PathBuf, tx: Sender<UpdateEvent>) {
+pub fn download_in_background(source: UpdateSource, ini_path: PathBuf, tx: Sender<UpdateEvent>) {
     std::thread::spawn(move || {
         let target_dir = win::current_exe()
             .parent()
@@ -234,41 +481,49 @@ pub fn download_in_background(base_url: String, ini_path: PathBuf, tx: Sender<Up
         if zip_path.exists() {
             let _ = std::fs::remove_file(&zip_path);
         }
-        let checksum_url = format!("{base_url}{}", meta::CHECKSUM_FILENAME);
-        let checksum_body = match win::http_get(&checksum_url, 30_000) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = tx.send(UpdateEvent::DownloadFailed(format!(
-                    "无法获取更新包校验文件：{e}"
-                )));
-                return;
-            }
-        };
-        let expected = match parse_sha256_text(&String::from_utf8_lossy(&checksum_body)) {
-            Some(v) => v,
-            None => {
-                let _ = tx.send(UpdateEvent::DownloadFailed(
-                    "更新包校验文件格式无效（应为 64 位十六进制 SHA-256）".to_string(),
-                ));
-                return;
-            }
-        };
 
-        let url = format!("{base_url}{}", meta::DOWNLOAD_FILENAME);
-        let body = match win::http_get(&url, 60_000) {
-            Ok(b) => b,
+        let expected = match resolve_expected_sha256(&source) {
+            Ok(v) => v,
             Err(e) => {
                 let _ = tx.send(UpdateEvent::DownloadFailed(e));
                 return;
             }
         };
-        let actual = sha256_hex(&body);
-        if !actual.eq_ignore_ascii_case(&expected) {
+
+        // Try the direct connection first, then each proxy prefix in order.
+        let mut errors: Vec<String> = Vec::new();
+        let mut downloaded: Option<Vec<u8>> = None;
+        for (i, url) in download_routes(&source).iter().enumerate() {
+            let label = route_label(i, &source);
+            // Give the direct GitHub attempt a shorter budget so a blocked
+            // connection falls back to the proxies quickly.
+            let timeout_ms = if i == 0 { 20_000 } else { 60_000 };
+            match win::http_get(url, timeout_ms) {
+                Ok(body) => {
+                    let actual = sha256_hex(&body);
+                    if actual.eq_ignore_ascii_case(&expected) {
+                        crate::logging::write(&format!("更新包下载成功（线路：{label}）"), 0);
+                        downloaded = Some(body);
+                        break;
+                    }
+                    let msg =
+                        format!("{label} 下载内容校验失败：期望 SHA-256 {expected}，实际 {actual}");
+                    crate::logging::write(&msg, 1);
+                    errors.push(msg);
+                }
+                Err(e) => {
+                    crate::logging::write(&format!("{label} 下载失败：{e}"), 1);
+                    errors.push(format!("{label}：{e}"));
+                }
+            }
+        }
+        let Some(body) = downloaded else {
             let _ = tx.send(UpdateEvent::DownloadFailed(format!(
-                "更新包完整性校验失败：期望 SHA-256 {expected}，实际 {actual}。已取消安装。"
+                "更新包完整性校验失败或所有下载线路均不可用：{}",
+                errors.join("；")
             )));
             return;
-        }
+        };
         if let Err(e) = std::fs::write(&zip_path, &body) {
             let _ = tx.send(UpdateEvent::DownloadFailed(e.to_string()));
             return;
@@ -277,7 +532,8 @@ pub fn download_in_background(base_url: String, ini_path: PathBuf, tx: Sender<Up
 
         // Copy ourselves to a temp helper so the install dir binary isn't locked.
         let self_exe = win::current_exe();
-        let helper = std::env::temp_dir().join(format!("auto_piano_puppet_updater_{}.exe", std::process::id()));
+        let helper =
+            std::env::temp_dir().join(format!("idv_assistant_updater_{}.exe", std::process::id()));
         if let Err(e) = std::fs::copy(&self_exe, &helper) {
             let _ = tx.send(UpdateEvent::DownloadFailed(e.to_string()));
             return;
@@ -307,7 +563,10 @@ pub fn helper_main(args: &[String]) -> ! {
     let parent_pid: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
     let zip_path = PathBuf::from(args.get(3).cloned().unwrap_or_default());
     let target_dir = PathBuf::from(args.get(4).cloned().unwrap_or_default());
-    let binary_name = args.get(5).cloned().unwrap_or_else(|| meta::BINARY_FILENAME.to_string());
+    let binary_name = args
+        .get(5)
+        .cloned()
+        .unwrap_or_else(|| meta::BINARY_FILENAME.to_string());
 
     // 1. wait for the previous instance to exit. No fixed timeout: the update
     // dialog may stay open for a long time before the user clicks "立即重启",
@@ -338,7 +597,9 @@ pub fn helper_main(args: &[String]) -> ! {
     if extract_result.is_ok() {
         // 3. start the new binary
         let exe = target_dir.join(&binary_name);
-        let _ = std::process::Command::new(&exe).current_dir(&target_dir).spawn();
+        let _ = std::process::Command::new(&exe)
+            .current_dir(&target_dir)
+            .spawn();
     }
 
     // 4. delete this temporary helper shortly after exit
@@ -414,7 +675,7 @@ mod tests {
         let h = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
         assert_eq!(parse_sha256_text(h), Some(h.to_ascii_lowercase()));
         assert_eq!(
-            parse_sha256_text(&format!("{h}  AutoPianoPuppet.zip\n")),
+            parse_sha256_text(&format!("{h}  IdentityVPerformanceAssistant.zip\n")),
             Some(h.to_ascii_lowercase())
         );
         assert_eq!(parse_sha256_text("not-a-hash"), None);
@@ -431,5 +692,80 @@ mod tests {
             ]
         );
         assert!(parse_feeds("  ").is_empty());
+    }
+
+    #[test]
+    fn proxy_list_and_route_order() {
+        let proxies = parse_proxies("https://gh-proxy.com; https://gh-proxy.org/");
+        assert_eq!(
+            proxies,
+            vec![
+                "https://gh-proxy.com/".to_string(),
+                "https://gh-proxy.org/".to_string()
+            ]
+        );
+        let routes = proxy_routes_for(
+            "https://github.com/o/r/releases/download/v1/a.zip",
+            &proxies,
+        );
+        assert_eq!(
+            routes,
+            vec![
+                "https://github.com/o/r/releases/download/v1/a.zip".to_string(),
+                "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/a.zip"
+                    .to_string(),
+                "https://gh-proxy.org/https://github.com/o/r/releases/download/v1/a.zip"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn github_release_json_parsing() {
+        let digest = "3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a";
+        let json = format!(
+            r#"{{
+              "tag_name": "v1.2.0",
+              "assets": [
+                {{ "name": "notes.txt", "browser_download_url": "https://example.com/notes.txt" }},
+                {{
+                  "name": "{}",
+                  "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0/{}",
+                  "digest": "sha256:{digest}"
+                }},
+                {{
+                  "name": "{}",
+                  "browser_download_url": "https://github.com/o/r/releases/download/v1.2.0/{}"
+                }}
+              ]
+            }}"#,
+            meta::DOWNLOAD_FILENAME,
+            meta::DOWNLOAD_FILENAME,
+            meta::CHECKSUM_FILENAME,
+            meta::CHECKSUM_FILENAME
+        );
+        let rel = parse_github_release(&json).expect("valid release json");
+        assert_eq!(rel.version, "1.2.0");
+        assert_eq!(rel.zip.name, meta::DOWNLOAD_FILENAME);
+        assert_eq!(rel.zip.sha256.as_deref(), Some(digest));
+        assert!(rel
+            .sha256_asset_url
+            .unwrap()
+            .ends_with(meta::CHECKSUM_FILENAME));
+
+        // Missing zip asset -> not an installable release.
+        assert!(parse_github_release(r#"{"tag_name":"v1.2.0","assets":[]}"#).is_none());
+        // Missing / invalid tag -> rejected.
+        assert!(parse_github_release(r#"{"assets":[]}"#).is_none());
+        assert!(parse_github_release(r#"{"tag_name":"latest","assets":[]}"#).is_none());
+        // Plain tag without the "v" prefix is accepted.
+        let plain = format!(
+            r#"{{"tag_name":"1.0.0","assets":[{{"name":"{}","browser_download_url":"https://example.com/a.zip"}}]}}"#,
+            meta::DOWNLOAD_FILENAME
+        );
+        let rel = parse_github_release(&plain).expect("plain tag");
+        assert_eq!(rel.version, "1.0.0");
+        assert_eq!(rel.zip.sha256, None);
+        assert_eq!(rel.sha256_asset_url, None);
     }
 }

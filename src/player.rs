@@ -1,6 +1,6 @@
-//! Auto-player for in-game instruments: port of the `genshin_main` timer loop
-//! in `DoMiSo.ahk`, extended to support multiple target games (Genshin Impact
-//! and Identity V) plus pause / resume (F10).
+//! Auto-player for in-game instruments: port of the upstream timer loop in
+//! AutoHotkey, targeting Identity V (`dwrg.exe`) with the complete 36-key
+//! layout plus pause / resume (F10).
 //!
 //! Timeline (after the 500 ms warm-up used by the original):
 //! * held notes are released `80 ms` before their nominal end (when the target
@@ -9,7 +9,7 @@
 //!   still-held key first (`prepare` pass);
 //! * due notes are pressed; notes shorter than `80 ms` are sent as a tap,
 //!   longer notes stay held (`key down`) until released;
-//! * pitches that are not in [[`GENSHIN_MAP`]] are skipped;
+//! * pitches outside the Identity V 36-key range are skipped;
 //! * in non-global mode playback stops when the game window disappears; in
 //!   global mode it stops when all notes are done;
 //! * pausing freezes the timeline and releases every held key; resuming
@@ -22,40 +22,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::logging;
-use crate::sheet::{
-    GameMode, GenshinNote, GENSHIN_MAP, IDV_BLACK_KEYS, IDV_WHITE_KEYS_BLACK_ENABLED,
-};
+use crate::sheet::{PlayNote, IDV_BLACK_KEYS, IDV_WHITE_KEYS};
 use crate::win;
 
-/// Supported game executables with their Chinese display names.
-pub const TARGET_GAME_EXES: [(&str, &str); 3] = [
-    ("GenshinImpact.exe", "原神"),
-    ("YuanShen.exe", "原神"),
-    ("dwrg.exe", "第五人格"),
-];
+/// Target game executable with its Chinese display name.
+pub const TARGET_GAME: (&str, &str) = ("dwrg.exe", "第五人格");
 
-/// Executables belonging to the selected game mode.
-pub fn target_exes(game_mode: GameMode) -> &'static [(&'static str, &'static str)] {
-    match game_mode {
-        GameMode::Genshin => &TARGET_GAME_EXES[0..2],
-        GameMode::IdentityV => &TARGET_GAME_EXES[2..3],
-    }
-}
-
-/// Find the first running game window for the selected game mode.
-pub fn find_game_window(game_mode: GameMode) -> Option<win::HWND> {
-    for (exe, name) in target_exes(game_mode) {
-        if let Some(hwnd) = win::find_window_by_exe(&[exe]) {
-            logging::write(&format!("已找到游戏窗口：{name}（{exe}）"), 1);
-            return Some(hwnd);
-        }
+/// Find the running Identity V game window.
+pub fn find_game_window() -> Option<win::HWND> {
+    let (exe, name) = TARGET_GAME;
+    if let Some(hwnd) = win::find_window_by_exe(&[exe]) {
+        logging::write(&format!("已找到游戏窗口：{name}（{exe}）"), 1);
+        return Some(hwnd);
     }
     None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
-    /// No supported game window was found.
+    /// No Identity V game window was found.
     NotRunning,
     /// The game window was found, but Windows refused to bring it to the
     /// foreground within the timeout (foreground lock / minimized / another
@@ -85,20 +70,16 @@ fn send_key(key: char, down: bool) {
     win::send_key_vk(key_vk(key), down);
 }
 
-/// Release every key that can appear in any supported layout.
+/// Release every key in the Identity V 36-key layout.
 fn release_all_keys() {
-    for map in [
-        &GENSHIN_MAP[..],
-        &IDV_WHITE_KEYS_BLACK_ENABLED[..],
-        &IDV_BLACK_KEYS[..],
-    ] {
+    for map in [&IDV_WHITE_KEYS[..], &IDV_BLACK_KEYS[..]] {
         for &(_, key) in map {
             send_key(key, false);
         }
     }
 }
 
-pub struct GenshinPlayer {
+pub struct IdvPlayer {
     playing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Requested pause state (toggled by F10 / the pause chip).
@@ -108,9 +89,9 @@ pub struct GenshinPlayer {
     thread: Option<JoinHandle<()>>,
 }
 
-impl GenshinPlayer {
+impl IdvPlayer {
     pub fn new() -> Self {
-        GenshinPlayer {
+        IdvPlayer {
             playing: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
@@ -139,13 +120,7 @@ impl GenshinPlayer {
         next
     }
 
-    /// `genshin_play` + `genshin_window_exist/active`.
-    pub fn start(
-        &mut self,
-        notes: Vec<GenshinNote>,
-        global_mode: bool,
-        game_mode: GameMode,
-    ) -> Result<(), StartError> {
+    pub fn start(&mut self, notes: Vec<PlayNote>, global_mode: bool) -> Result<(), StartError> {
         if self.is_playing() {
             return Ok(());
         }
@@ -161,9 +136,9 @@ impl GenshinPlayer {
             }
             target = fg;
         } else {
-            let hwnd = find_game_window(game_mode).ok_or(StartError::NotRunning)?;
+            let hwnd = find_game_window().ok_or(StartError::NotRunning)?;
             win::activate_window(hwnd);
-            // WinWaitActive, ahk_id %genshin_hwnd%,, 0
+            // WinWaitActive, ahk_id %game_hwnd%,, 0
             let deadline = Instant::now() + Duration::from_secs(5);
             while win::foreground_window() != hwnd {
                 if !win::window_exists(hwnd) {
@@ -189,13 +164,20 @@ impl GenshinPlayer {
         let start_time = Instant::now() + Duration::from_millis(500);
         self.thread = Some(std::thread::spawn(move || {
             player_loop(
-                notes, target, global_mode, stop, playing, pause, paused, start_time,
+                notes,
+                target,
+                global_mode,
+                stop,
+                playing,
+                pause,
+                paused,
+                start_time,
             );
         }));
         Ok(())
     }
 
-    /// `genshin_stop`: stop the loop and release every mapped key.
+    /// Stop the loop and release every mapped key.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.pause.store(false, Ordering::SeqCst);
@@ -207,19 +189,19 @@ impl GenshinPlayer {
     }
 }
 
-impl Default for GenshinPlayer {
+impl Default for IdvPlayer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for GenshinPlayer {
+impl Drop for IdvPlayer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-fn release_note(pressed: &mut Vec<GenshinNote>, elem: &GenshinNote) {
+fn release_note(pressed: &mut Vec<PlayNote>, elem: &PlayNote) {
     let before = pressed.len();
     pressed.retain(|p| p.note != elem.note);
     if pressed.len() != before {
@@ -229,7 +211,7 @@ fn release_note(pressed: &mut Vec<GenshinNote>, elem: &GenshinNote) {
     }
 }
 
-fn play_note(pressed: &mut Vec<GenshinNote>, elem: &GenshinNote) {
+fn play_note(pressed: &mut Vec<PlayNote>, elem: &PlayNote) {
     let Some(key) = elem.note else {
         return;
     };
@@ -245,7 +227,7 @@ fn play_note(pressed: &mut Vec<GenshinNote>, elem: &GenshinNote) {
 
 #[allow(clippy::too_many_arguments)]
 fn player_loop(
-    notes: Vec<GenshinNote>,
+    notes: Vec<PlayNote>,
     target: win::HWND,
     global_mode: bool,
     stop: Arc<AtomicBool>,
@@ -255,7 +237,7 @@ fn player_loop(
     start_time: Instant,
 ) {
     let mut pressed_p: usize = 0;
-    let mut pressed: Vec<GenshinNote> = Vec::new();
+    let mut pressed: Vec<PlayNote> = Vec::new();
     // Total time spent paused, added to the start time so the timeline freezes.
     let mut paused_total = Duration::ZERO;
     let mut paused_since: Option<Instant> = None;
@@ -321,7 +303,7 @@ fn player_loop(
         let active = true;
 
         // release held notes near their end
-        let due: Vec<GenshinNote> = pressed
+        let due: Vec<PlayNote> = pressed
             .iter()
             .filter(|e| delta >= e.delay + e.time - 80)
             .copied()
@@ -354,7 +336,7 @@ fn player_loop(
         win::sleep_ms(1);
     }
 
-    // `genshin_stop`: release every mapped key
+    // release every mapped key
     release_all_keys();
     pressed.clear();
     paused.store(false, Ordering::SeqCst);
@@ -387,27 +369,13 @@ mod tests {
     }
 
     #[test]
-    fn game_mode_selects_matching_executables() {
-        let genshin: Vec<&str> = target_exes(GameMode::Genshin).iter().map(|(e, _)| *e).collect();
-        assert_eq!(genshin, vec!["GenshinImpact.exe", "YuanShen.exe"]);
-        let idv: Vec<&str> = target_exes(GameMode::IdentityV).iter().map(|(e, _)| *e).collect();
-        assert_eq!(idv, vec!["dwrg.exe"]);
-    }
-
-    #[test]
-    fn target_games_include_genshin_and_identity_v() {
-        let names: Vec<&str> = TARGET_GAME_EXES.iter().map(|(exe, _)| *exe).collect();
-        assert!(names.contains(&"GenshinImpact.exe"));
-        assert!(names.contains(&"YuanShen.exe"));
-        assert!(names.contains(&"dwrg.exe"));
-        assert!(TARGET_GAME_EXES
-            .iter()
-            .any(|(exe, name)| *exe == "dwrg.exe" && *name == "第五人格"));
+    fn target_game_is_identity_v_only() {
+        assert_eq!(TARGET_GAME, ("dwrg.exe", "第五人格"));
     }
 
     #[test]
     fn pause_toggle_is_ignored_when_idle() {
-        let player = GenshinPlayer::new();
+        let player = IdvPlayer::new();
         assert!(!player.toggle_pause());
         assert!(!player.is_paused());
         assert!(!player.is_playing());
@@ -415,12 +383,12 @@ mod tests {
 
     #[test]
     fn release_removes_all_same_key() {
-        let a = GenshinNote {
+        let a = PlayNote {
             delay: 0,
             time: 100,
             note: Some('a'),
         };
-        let b = GenshinNote {
+        let b = PlayNote {
             delay: 0,
             time: 100,
             note: Some('s'),
