@@ -99,9 +99,38 @@ pub fn decrypt_dms(data: &[u8]) -> Option<(String, String)> {
     ))
 }
 
+/// Byte lengths of the plaintext (before `======`) and ciphertext (after it)
+/// sections, including the `\r\n` that [`encrypt_dms`] appends to each line.
+pub fn dms_section_lengths(text: &str) -> (usize, usize) {
+    let mut plain_len = 0usize;
+    let mut cipher_len = 0usize;
+    let mut cipher = false;
+    for line in ahk_lines(text) {
+        if line.contains("======") {
+            cipher = true;
+            continue;
+        }
+        let target = if cipher { &mut cipher_len } else { &mut plain_len };
+        *target += line.len() + 2;
+    }
+    (plain_len, cipher_len)
+}
+
 /// `Encrypt_dms_enc`: encrypt the part after the `======` divider.
 /// The parts before the divider stay in plain text (comment / metadata).
-pub fn encrypt_dms(text: &str, random_key: [u8; 4]) -> Vec<u8> {
+///
+/// The `.dms` header stores both section lengths as `u16`; sections larger
+/// than 65535 bytes are rejected instead of silently truncating the header
+/// and producing a corrupt file.
+pub fn encrypt_dms(text: &str, random_key: [u8; 4]) -> Result<Vec<u8>, String> {
+    let (plain_len, cipher_len) = dms_section_lengths(text);
+    if plain_len > u16::MAX as usize || cipher_len > u16::MAX as usize {
+        return Err(format!(
+            "谱面过大，无法加密发布：明文段 {plain_len} 字节、密文段 {cipher_len} 字节，单项上限为 {} 字节。请拆分或精简谱面。",
+            u16::MAX
+        ));
+    }
+
     let mut plaintext: Vec<u8> = Vec::new();
     let mut ciphertext: Vec<u8> = Vec::new();
     let mut cipher = false;
@@ -115,8 +144,8 @@ pub fn encrypt_dms(text: &str, random_key: [u8; 4]) -> Vec<u8> {
         target.extend_from_slice(b"\r\n");
     }
 
-    let plain_len = plaintext.len();
-    let cipher_len = ciphertext.len();
+    debug_assert_eq!(plaintext.len(), plain_len);
+    debug_assert_eq!(ciphertext.len(), cipher_len);
 
     let mut head = [0u8; 16];
     head[..8].copy_from_slice(&MAGIC);
@@ -144,7 +173,23 @@ pub fn encrypt_dms(text: &str, random_key: [u8; 4]) -> Vec<u8> {
     out.extend_from_slice(&head);
     out.extend_from_slice(&plaintext);
     out.extend_from_slice(&ciphertext);
-    out
+    Ok(out)
+}
+
+/// Pick a non-existing `.dms` path in `dir` for `base_name`
+/// (`base_name.dms`, `base_name_2.dms`, ...), avoiding same-second overwrites.
+pub fn unique_publish_path(dir: &std::path::Path, base_name: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("{base_name}.dms"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=9999u32 {
+        let candidate = dir.join(format!("{base_name}_{n}.dms"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base_name}_{}.dms", crate::win::local_time().milliseconds))
 }
 
 /// Small non-cryptographic RNG for the 4-byte header key (the original used
@@ -194,7 +239,7 @@ mod tests {
     #[test]
     fn encrypt_decrypt_roundtrip() {
         let src = "author: test\n=======================\n1=C\nbpm=120\n1 2 3 4\r\n";
-        let enc = encrypt_dms(src, [0x11, 0x22, 0x33, 0x44]);
+        let enc = encrypt_dms(src, [0x11, 0x22, 0x33, 0x44]).unwrap();
         assert!(is_dms_bytes(&enc));
         let (plain, cipher) = decrypt_dms(&enc).unwrap();
         assert_eq!(plain, "author: test\r\n");
@@ -203,9 +248,40 @@ mod tests {
     }
 
     #[test]
+    fn encrypt_rejects_sections_over_u16_limit() {
+        // Ciphertext section over 65535 bytes.
+        let huge_sheet = format!("title\n======\n{}", "1 ".repeat(40_000));
+        let err = encrypt_dms(&huge_sheet, [1, 2, 3, 4]).unwrap_err();
+        assert!(err.contains("65535"));
+        assert!(err.contains("密文段"));
+
+        // Plaintext (comment) section over 65535 bytes.
+        let huge_comment = format!("{}\n======\n1", "a".repeat(65_534));
+        let err = encrypt_dms(&huge_comment, [1, 2, 3, 4]).unwrap_err();
+        assert!(err.contains("明文段"));
+    }
+
+    #[test]
+    fn unique_publish_path_avoids_same_second_overwrite() {
+        let dir = std::env::temp_dir().join(format!("domiso_publish_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "DoMiSoCipher_20261224120000";
+        let first = unique_publish_path(&dir, base);
+        assert_eq!(first.file_name().unwrap(), "DoMiSoCipher_20261224120000.dms");
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_publish_path(&dir, base);
+        assert_eq!(second.file_name().unwrap(), "DoMiSoCipher_20261224120000_2.dms");
+        std::fs::write(&second, b"x").unwrap();
+        let third = unique_publish_path(&dir, base);
+        assert_eq!(third.file_name().unwrap(), "DoMiSoCipher_20261224120000_3.dms");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn encrypt_header_matches_original_layout() {
         let src = "ab======\nX";
-        let enc = encrypt_dms(src, [1, 2, 3, 4]);
+        let enc = encrypt_dms(src, [1, 2, 3, 4]).unwrap();
         assert_eq!(&enc[..8], &MAGIC);
         assert_eq!(&enc[8..12], &[1, 2, 3, 4]);
         // plaintext "ab======\r\n"? No: the divider line is dropped, "ab======\n" is divider line too.

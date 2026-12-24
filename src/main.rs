@@ -81,7 +81,15 @@ fn main() {
 
     // `UAC()`: relaunch elevated unless non-admin mode is enabled
     if !settings.non_admin && !win::is_admin() && !args.iter().any(|a| a == "/restart") {
-        win::relaunch_as_admin("/restart");
+        if !win::relaunch_as_admin("/restart") {
+            win::message_box_error(
+                meta::NAME_ZH,
+                "未获得管理员权限，无法启动自动演奏。\n\n\
+                 请重新运行并在系统提示中选择「是」；\n\
+                 如果只需要编辑和试听谱面，可在 setting.ini 的 [update] 段设置\n\
+                 nonAdminMode=1 后再启动。",
+            );
+        }
         return;
     }
 

@@ -184,11 +184,14 @@ impl KeyLayout {
     }
 
     /// Map a MIDI pitch to the keyboard key for this layout.
+    ///
+    /// In Identity V's direct 36-key layout the complete playable range is
+    /// MIDI 48–83. Pitches outside that range must stay unmapped instead of
+    /// falling through to the black-key snapping logic, which could turn an
+    /// out-of-range note into a wrong in-range pitch.
     pub fn key_for(self, midi_note: i32, semitone: Option<i32>) -> Option<char> {
         if self.direct_black_keys() {
-            if let Some(k) = identityv_black_enabled_key(midi_note) {
-                return Some(k);
-            }
+            return identityv_black_enabled_key(midi_note);
         }
         game_key(midi_note, self.black_mode, semitone)
     }
@@ -235,6 +238,12 @@ pub fn game_key(midi_note: i32, mode: BlackKeyMode, semitone: Option<i32>) -> Op
     if let Some(k) = genshin_key(midi_note) {
         return Some(k);
     }
+    // Only ledger-line black keys inside the 48–83 keyboard range may be
+    // snapped; an out-of-range pitch must not be pulled back onto the edge
+    // key (e.g. MIDI 84 with Down mode would otherwise play 83/'u').
+    if !(48..=83).contains(&midi_note) {
+        return None;
+    }
     let dir = match mode {
         BlackKeyMode::Off => return None,
         BlackKeyMode::Down => -1,
@@ -245,6 +254,19 @@ pub fn game_key(midi_note: i32, mode: BlackKeyMode, semitone: Option<i32>) -> Op
         },
     };
     genshin_key(midi_note + dir)
+}
+
+/// Convert a computed pitch to a valid MIDI note byte.
+///
+/// Jianpu allows an arbitrary number of `+` / `-` octave markers. Casting an
+/// out-of-range `i32` directly to `u8` (or via `u16`) would wrap around and
+/// play an unrelated pitch, so anything outside MIDI 0–127 is rejected.
+pub fn midi_note_byte(note_tune: i32) -> Option<u8> {
+    if (0..=127).contains(&note_tune) {
+        Some(note_tune as u8)
+    } else {
+        None
+    }
 }
 
 /// Offset table from scale degree to semitones. Index 0 mirrors the original
@@ -656,6 +678,8 @@ struct Parser {
     genshin: Vec<GenshinNote>,
     genshin_delay: f64,
     total_beats: f64,
+    note_count: usize,
+    genshin_fit_count: usize,
     layout: KeyLayout,
 
     // per-line state
@@ -683,6 +707,8 @@ impl Parser {
             genshin: Vec::new(),
             genshin_delay: 0.0,
             total_beats: 0.0,
+            note_count: 0,
+            genshin_fit_count: 0,
             layout,
             chord: false,
             chord_time: 0.0,
@@ -760,7 +786,7 @@ impl Parser {
         }
 
         if self.chord {
-            if note_tune > 0 {
+            if midi_note_byte(note_tune).is_some() {
                 self.chord_cache.push((note_tune, note_time, t.semitone));
                 if note_time > self.chord_time {
                     self.chord_time = note_time;
@@ -792,15 +818,17 @@ impl Parser {
             self.arpeggio_delay = 0.0;
         }
 
-        if note_tune > 0 {
-            self.timeline.note(note_tune as u8, note_time, 50);
+        if let Some(midi_note) = midi_note_byte(note_tune) {
+            self.timeline.note(midi_note, note_time, 50);
             self.timeline.delay(note_time);
             self.genshin.push(GenshinNote {
                 delay: self.genshin_delay.round_ties_even() as i64,
                 time: note_time.round_ties_even() as i64,
                 note: self.layout.key_for(note_tune, t.semitone),
             });
+            self.count_note(note_tune, t.semitone);
         } else {
+            // Out-of-range pitch: keep its duration, but never wrap into MIDI.
             self.timeline.delay(note_time);
         }
         self.genshin_delay += note_time;
@@ -808,6 +836,16 @@ impl Parser {
             self.total_beats += note_time / self.beat_time;
         }
         self.last_note_time = note_time;
+    }
+
+    /// Record one emitted MIDI note and whether the active layout can play it.
+    /// The semitone (if any) is passed through so `Smart` mode counts the
+    /// actual up/down snap decision instead of an approximated pitch.
+    fn count_note(&mut self, midi_note: i32, semitone: Option<i32>) {
+        self.note_count += 1;
+        if self.layout.key_for(midi_note, semitone).is_some() {
+            self.genshin_fit_count += 1;
+        }
     }
 
     fn bracket_end_parser(&mut self, ch: u8, markers: &str) {
@@ -818,7 +856,10 @@ impl Parser {
             }
             let cache = std::mem::take(&mut self.chord_cache);
             for (note, _time, semi) in &cache {
-                self.timeline.note(*note as u8, self.chord_time, 50);
+                if let Some(midi_note) = midi_note_byte(*note) {
+                    self.timeline.note(midi_note, self.chord_time, 50);
+                    self.count_note(*note, *semi);
+                }
                 self.genshin.push(GenshinNote {
                     delay: self.genshin_delay.round_ties_even() as i64,
                     time: self.chord_time.round_ties_even() as i64,
@@ -841,14 +882,15 @@ impl Parser {
                 let mk = mtime / mlen;
                 for (note, time, semi) in cache {
                     let dur = mk * time;
-                    if note > 0 {
-                        self.timeline.note(note as u8, dur, 50);
+                    if let Some(midi_note) = midi_note_byte(note) {
+                        self.timeline.note(midi_note, dur, 50);
+                        self.count_note(note, semi);
                     }
                     self.timeline.delay(dur);
                     self.genshin.push(GenshinNote {
                         delay: self.genshin_delay.round_ties_even() as i64,
                         time: dur.round_ties_even() as i64,
-                        note: if note > 0 {
+                        note: if midi_note_byte(note).is_some() {
                             self.layout.key_for(note, semi)
                         } else {
                             None
@@ -862,26 +904,14 @@ impl Parser {
     }
 
     fn finish(mut self) -> ParsedSheet {
-        let mut note_count = 0usize;
-        let mut genshin_fit_count = 0usize;
-        for events in self.timeline.map.values() {
-            for ev in events {
-                if let MidiEvent::NoteOn { index, .. } = ev {
-                    note_count += 1;
-                    if self.layout.key_for(*index as i32, None).is_some() {
-                        genshin_fit_count += 1;
-                    }
-                }
-            }
-        }
         let _ = &mut self.arpeggio_start;
         let _ = self.arpeggio_delay_set;
         ParsedSheet {
             timeline: self.timeline,
             genshin: self.genshin,
             total_beats: self.total_beats,
-            note_count,
-            genshin_fit_count,
+            note_count: self.note_count,
+            genshin_fit_count: self.genshin_fit_count,
         }
     }
 }
@@ -1294,6 +1324,93 @@ mod tests {
         assert_eq!(GameMode::parse_ini(Some("IdentityV")), GameMode::IdentityV);
         assert_eq!(GameMode::parse_ini(Some("0")), GameMode::Genshin);
         assert_eq!(GameMode::parse_ini(None), GameMode::Genshin);
+    }
+
+    #[test]
+    fn identityv_direct_layout_rejects_out_of_range_instead_of_snapping() {
+        for mode in [
+            BlackKeyMode::Off,
+            BlackKeyMode::Down,
+            BlackKeyMode::Up,
+            BlackKeyMode::Smart,
+        ] {
+            let layout = KeyLayout::new(GameMode::IdentityV, true, mode);
+            // ++1 = MIDI 84 (above B5=83); ---1 = MIDI 24 (below C3=48).
+            let high = parse_sheet_layout("++1", 0, layout);
+            assert_eq!(high.genshin[0].note, None, "mode={mode:?}");
+            assert_eq!(high.genshin_fit_count, 0);
+            let low = parse_sheet_layout("---1", 0, layout);
+            assert_eq!(low.genshin[0].note, None, "mode={mode:?}");
+            assert_eq!(low.genshin_fit_count, 0);
+        }
+        // The same out-of-range note remains unmapped in Genshin mode too.
+        let genshin = parse_sheet_with("++1", 0, BlackKeyMode::Down);
+        assert_eq!(genshin.genshin[0].note, None);
+    }
+
+    #[test]
+    fn excessive_octave_markers_do_not_wrap_midi_pitch() {
+        assert_eq!(midi_note_byte(60), Some(60));
+        assert_eq!(midi_note_byte(127), Some(127));
+        assert_eq!(midi_note_byte(128), None);
+        assert_eq!(midi_note_byte(-1), None);
+
+        // Six '+' markers => 60 + 72 = 132 (>127, previously wrapped to 132-256).
+        let high = parse_sheet("++++++1 1", 0);
+        assert_eq!(high.note_count, 1);
+        assert_eq!(high.genshin, vec![GenshinNote {
+            delay: 750,
+            time: 750,
+            note: Some('a'),
+        }]);
+        assert!(high.timeline.map.values().flatten().all(|ev| match ev {
+            MidiEvent::NoteOn { index, .. } => *index == 60,
+            _ => true,
+        }));
+
+        // Excessive '+' markers inside chords / multiplets must not wrap either.
+        let chord = parse_sheet("( ++++++1 1 )", 0);
+        assert_eq!(chord.note_count, 1);
+        assert_eq!(chord.genshin, vec![GenshinNote {
+            delay: 0,
+            time: 750,
+            note: Some('a'),
+        }]);
+
+        let multiplet = parse_sheet("{ ++++++1 1 }", 0);
+        assert_eq!(multiplet.note_count, 1);
+        assert_eq!(multiplet.genshin.len(), 2);
+        assert_eq!(multiplet.genshin[0].note, None);
+        assert_eq!(multiplet.genshin[1].note, Some('a'));
+        assert!(multiplet.timeline.map.values().flatten().all(|ev| match ev {
+            MidiEvent::NoteOn { index, .. } => *index == 60,
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn smart_fit_count_uses_actual_flat_direction() {
+        // -1b = MIDI 47: the smart flat direction snaps down to 46 (outside the
+        // 21-key layout), while the old approximation (default up) would have
+        // counted 48 ('z') as playable.
+        let p = parse_sheet_with("-1b", 0, BlackKeyMode::Smart);
+        assert_eq!(p.genshin[0].note, None);
+        assert_eq!(p.note_count, 1);
+        assert_eq!(p.genshin_fit_count, 0);
+
+        // 1# = C#4 snaps up to D4 ('s') and counts as playable.
+        let sharp = parse_sheet_with("1#", 0, BlackKeyMode::Smart);
+        assert_eq!(sharp.genshin[0].note, Some('s'));
+        assert_eq!(sharp.genshin_fit_count, 1);
+
+        // Same rule applies inside a chord.
+        let chord = parse_sheet_with("( -1b 1# )", 0, BlackKeyMode::Smart);
+        assert_eq!(
+            chord.genshin.iter().map(|n| n.note).collect::<Vec<_>>(),
+            vec![None, Some('s')]
+        );
+        assert_eq!(chord.note_count, 2);
+        assert_eq!(chord.genshin_fit_count, 1);
     }
 
     #[test]

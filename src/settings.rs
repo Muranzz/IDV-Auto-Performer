@@ -149,6 +149,11 @@ pub struct Settings {
     pub log_level: i32,
     pub last_update: String,
     pub auto_update: bool,
+    /// Optional semicolon-separated update feed base URLs. Each feed must
+    /// serve `version.txt`, `AutoPianoPuppet.zip` and its `.sha256` file.
+    /// Empty means this build has no configured update source.
+    pub update_feed: String,
+    #[allow(dead_code)]
     pub mirror: i32,
     // [setup]
     pub global_mode: bool,
@@ -169,6 +174,7 @@ impl Default for Settings {
             log_level: 0,
             last_update: "0".to_string(),
             auto_update: true,
+            update_feed: String::new(),
             mirror: 1,
             global_mode: false,
             game_mode: 0,
@@ -187,6 +193,7 @@ impl Settings {
             log_level: ini.get_i32("update", "log", 0),
             last_update: ini.get_string("update", "last", "0"),
             auto_update: ini.get_bool("update", "autoupdate", true),
+            update_feed: ini.get_string("update", "feed", ""),
             mirror: ini.get_i32("update", "mirror", 1),
             global_mode: ini.get_bool("setup", "globalMode", false),
             game_mode: crate::sheet::GameMode::parse_ini(ini.get("setup", "gameMode")).code(),

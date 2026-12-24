@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Differential test: Rust `Domiso-Genshin.exe --dump` vs reference_parser.py.
+"""Differential test: Rust `自动弹琴人偶.exe --dump` vs reference_parser.py.
 
 Usage:
-  python tools/difftest.py [--exe target/debug/Domiso-Genshin.exe] [--fuzz 300]
+  python tools/difftest.py [--exe target/debug/自动弹琴人偶.exe] [--fuzz 300]
 
 Compares parsed output for every bundled sheet plus randomly generated
 sheets (commands, notes, chords, multiplets, arpeggios, rollback).
@@ -105,7 +105,7 @@ def rand_note(rng, allow_arp=True):
 
 
 def main():
-    exe = os.path.join(ROOT, 'target', 'debug', 'Domiso-Genshin.exe')
+    exe = os.path.join(ROOT, 'target', 'debug', '自动弹琴人偶.exe')
     fuzz = 300
     args = sys.argv[1:]
     i = 0

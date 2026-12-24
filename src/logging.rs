@@ -15,6 +15,25 @@ struct Logger {
 
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
 static LOG_LEVEL: AtomicI32 = AtomicI32::new(0);
+static ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn error_slot() -> &'static Mutex<Option<String>> {
+    ERROR.get_or_init(|| Mutex::new(None))
+}
+
+fn report_error(message: String) {
+    if let Ok(mut guard) = error_slot().lock() {
+        if guard.is_none() {
+            *guard = Some(message);
+        }
+    }
+}
+
+/// Take the most recent logging failure (if any) so the UI can tell the user
+/// instead of silently losing logs.
+pub fn take_error() -> Option<String> {
+    error_slot().lock().ok().and_then(|mut guard| guard.take())
+}
 
 pub fn init(log_level: i32) {
     LOG_LEVEL.store(log_level, Ordering::Relaxed);
@@ -23,19 +42,30 @@ pub fn init(log_level: i32) {
     if let Ok(meta) = std::fs::metadata(path) {
         let size_kb = meta.len() / 1024;
         if size_kb > 512 {
-            let _ = std::fs::remove_file(path);
+            if let Err(e) = std::fs::remove_file(path) {
+                report_error(format!("无法轮转旧日志：{e}"));
+            }
         } else if size_kb > 128 {
             if let Ok(text) = std::fs::read_to_string(path) {
                 let mut keep = String::from("Deleted old logs to keep log files smaller than 128kb\r\n");
                 let half: String = text.chars().take(text.chars().count() / 2).collect();
                 keep.push_str(&half);
-                let _ = std::fs::write(path, keep);
+                if let Err(e) = std::fs::write(path, keep) {
+                    report_error(format!("无法截断旧日志：{e}"));
+                }
             }
         }
     }
 
-    let file = OpenOptions::new().create(true).append(true).open(path).ok();
-    let _ = LOGGER.set(Mutex::new(Logger { file }));
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => {
+            let _ = LOGGER.set(Mutex::new(Logger { file: Some(file) }));
+        }
+        Err(e) => {
+            report_error(format!("无法打开 domiso.log：{e}"));
+            let _ = LOGGER.set(Mutex::new(Logger { file: None }));
+        }
+    }
 }
 
 pub fn set_level(level: i32) {
@@ -52,8 +82,13 @@ pub fn write(text: &str, level: i32) {
     let (h, m, s, ms) = crate::win::local_clock();
     if let Ok(mut guard) = logger.lock() {
         if let Some(file) = guard.file.as_mut() {
-            let _ = writeln!(file, "{h}:{m:02}:{s:02}.{ms:03}[L{level}]:{text}");
-            let _ = file.flush();
+            if let Err(e) = writeln!(file, "{h}:{m:02}:{s:02}.{ms:03}[L{level}]:{text}") {
+                report_error(format!("写入 domiso.log 失败：{e}"));
+                return;
+            }
+            if let Err(e) = file.flush() {
+                report_error(format!("刷新 domiso.log 失败：{e}"));
+            }
         }
     }
 }
@@ -62,7 +97,9 @@ pub fn flush() {
     if let Some(logger) = LOGGER.get() {
         if let Ok(mut guard) = logger.lock() {
             if let Some(file) = guard.file.as_mut() {
-                let _ = file.flush();
+                if let Err(e) = file.flush() {
+                    report_error(format!("刷新 domiso.log 失败：{e}"));
+                }
             }
         }
     }

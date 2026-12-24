@@ -1,13 +1,23 @@
 # Changes
 
-Domiso原神特别版
+自动弹琴人偶
 
-Domiso for Genshin
+Auto Piano Puppet
 
 ## v1.0.0
 
-- 修复了长按逻辑相关的问题
-- Fixed issues related to long press logic
+- 软件统一更名为「自动弹琴人偶」，版本号 1.0.0，可执行文件更名为 `自动弹琴人偶.exe` 并写入 PE 版本信息
+- 第五人格开启 15 键黑键后，低音 7 映射为左中括号 `[`，该键单独使用扫描码发送
+- 修复长按逻辑相关的问题；修复暂停状态下关闭游戏后界面卡在「已暂停」的问题
+- 修复全局模式与非全局模式的焦点行为：非全局失焦立即停止并松开按键，全局模式切到其他窗口仍继续发送
+- 修复未映射音符连续跳过时造成的时序延迟，以及第五人格 36 键模式越界音符回退导致音高错误的问题
+- 修复过多升降号导致 MIDI 音高回绕、智能升降模式适配率统计不准确的问题
+- `.dms` 加密发布拒绝超过 65535 字节的谱面，同一秒内重复发布不再覆盖同名文件
+- 修复启动试听状态同步、更新器等待时序并增加更新包 SHA-256 完整性校验
+- 修复 UAC 被拒绝时静默退出、窗口识别/前置失败提示不准确、设置和日志写入失败无提示等问题
+- Fixed long-press logic issues; fixed playback stuck on "paused" after the game closes
+- Unified the application name as "自动弹琴人偶" and version 1.0.0 with PE version resource
+- Fixed `.dms` size overflow and same-second publish overwrite; added update archive checksum
 
 ## v0.99.8
 

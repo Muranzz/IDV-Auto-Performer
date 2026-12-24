@@ -28,6 +28,15 @@ pub struct SystemTime {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
 pub struct TokenElevation {
     pub token_is_elevated: u32,
 }
@@ -106,6 +115,12 @@ extern "system" {
     pub fn GetAsyncKeyState(vkey: i32) -> i16;
     pub fn MapVirtualKeyW(code: UINT, map_type: UINT) -> UINT;
     pub fn SendInput(count: UINT, inputs: *const Input, size: i32) -> UINT;
+    pub fn GetWindow(hwnd: HWND, cmd: UINT) -> HWND;
+    pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+    pub fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
+    pub fn ShowWindow(hwnd: HWND, show_cmd: i32) -> BOOL;
+    pub fn IsIconic(hwnd: HWND) -> BOOL;
+    pub fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, flags: UINT) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -300,9 +315,30 @@ pub fn foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
-pub fn set_foreground_window(hwnd: HWND) {
+/// Restore a minimized game window and ask Windows to bring it to the
+/// foreground. `SetForegroundWindow` can still be refused by the foreground
+/// lock; callers should verify `foreground_window() == hwnd` afterwards.
+pub fn activate_window(hwnd: HWND) -> bool {
     unsafe {
-        SetForegroundWindow(hwnd);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, 9); // SW_RESTORE
+        }
+        SetForegroundWindow(hwnd) != 0
+    }
+}
+
+/// Show a native blocking message box (used before the egui loop exists,
+/// e.g. when UAC elevation is refused or on exit-time settings failure).
+pub fn message_box_error(title: &str, text: &str) {
+    let title_w = to_wide(title);
+    let text_w = to_wide(text);
+    unsafe {
+        MessageBoxW(
+            0,
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            0x0000_0010, // MB_OK | MB_ICONERROR
+        );
     }
 }
 
@@ -351,11 +387,27 @@ fn collect_visible_windows() -> Vec<HWND> {
     list
 }
 
-/// Find the first visible top-level window belonging to one of `exe_names`
+fn window_area(hwnd: HWND) -> i64 {
+    let mut rect = Rect::default();
+    let ok = unsafe { GetWindowRect(hwnd, &mut rect as *mut Rect) };
+    if ok == 0 {
+        return 0;
+    }
+    let w = (rect.right - rect.left).max(0) as i64;
+    let h = (rect.bottom - rect.top).max(0) as i64;
+    w * h
+}
+
+/// Find the most plausible main window belonging to one of `exe_names`
 /// (compared case-insensitively on the executable file name).
+///
+/// A process can own several visible top-level windows (splash screens,
+/// overlays, IME helpers). Prefer an unowned window with a non-empty title
+/// and the largest client area instead of blindly taking the first match.
 pub fn find_window_by_exe(exe_names: &[&str]) -> Option<HWND> {
     let windows = collect_visible_windows();
     let mut cache: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
+    let mut best: Option<(HWND, (bool, bool, i64))> = None;
     for hwnd in windows {
         let pid = window_pid(hwnd);
         if pid == 0 {
@@ -371,11 +423,16 @@ pub fn find_window_by_exe(exe_names: &[&str]) -> Option<HWND> {
         });
         if let Some(name) = name {
             if exe_names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-                return Some(hwnd);
+                let owned = unsafe { GetWindow(hwnd, 4 /* GW_OWNER */) != 0 };
+                let has_title = unsafe { GetWindowTextLengthW(hwnd) > 0 };
+                let score = (!owned, has_title, window_area(hwnd));
+                if best.map_or(true, |(_, current)| score > current) {
+                    best = Some((hwnd, score));
+                }
             }
         }
     }
-    None
+    best.map(|(hwnd, _)| hwnd)
 }
 
 pub fn window_exists(hwnd: HWND) -> bool {

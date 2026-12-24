@@ -57,6 +57,10 @@ pub fn find_game_window(game_mode: GameMode) -> Option<win::HWND> {
 pub enum StartError {
     /// No supported game window was found.
     NotRunning,
+    /// The game window was found, but Windows refused to bring it to the
+    /// foreground within the timeout (foreground lock / minimized / another
+    /// elevated window).
+    ActivateFailed,
     /// Global mode: the currently active window is this app itself.
     SelfFocused,
 }
@@ -158,12 +162,15 @@ impl GenshinPlayer {
             target = fg;
         } else {
             let hwnd = find_game_window(game_mode).ok_or(StartError::NotRunning)?;
-            win::set_foreground_window(hwnd);
+            win::activate_window(hwnd);
             // WinWaitActive, ahk_id %genshin_hwnd%,, 0
             let deadline = Instant::now() + Duration::from_secs(5);
             while win::foreground_window() != hwnd {
-                if !win::window_exists(hwnd) || Instant::now() >= deadline {
+                if !win::window_exists(hwnd) {
                     return Err(StartError::NotRunning);
+                }
+                if Instant::now() >= deadline {
+                    return Err(StartError::ActivateFailed);
                 }
                 win::sleep_ms(10);
             }
@@ -254,6 +261,23 @@ fn player_loop(
     let mut paused_since: Option<Instant> = None;
 
     while !stop.load(Ordering::SeqCst) {
+        // Both modes need the original target window to still exist; a closed
+        // game must end playback (including while paused) instead of leaving
+        // the UI stuck on "已暂停".
+        let target_gone = !win::window_exists(target);
+        let lost_foreground = !global_mode && win::foreground_window() != target;
+        if target_gone || lost_foreground {
+            logging::write(
+                if target_gone {
+                    "目标游戏窗口已关闭，自动停止演奏"
+                } else {
+                    "目标游戏窗口失去前台焦点，自动停止演奏"
+                },
+                0,
+            );
+            break;
+        }
+
         // --- F10 pause / resume -------------------------------------
         if pause.load(Ordering::SeqCst) {
             if paused_since.is_none() {
@@ -270,19 +294,17 @@ fn player_loop(
             paused_total += t.elapsed();
             paused.store(false, Ordering::SeqCst);
             logging::write("继续自动演奏", 0);
-            // re-press notes that were held when playback was paused
-            if win::foreground_window() == target {
-                for e in &pressed {
-                    if let Some(key) = e.note {
-                        send_key(key, true);
-                    }
+            // re-press notes that were held when playback was paused.
+            // Global mode continues even after the window loses foreground;
+            // non-global mode has already been checked above.
+            for e in &pressed {
+                if let Some(key) = e.note {
+                    send_key(key, true);
                 }
             }
         }
 
-        if (pressed_p >= notes.len() && pressed.is_empty())
-            || (!global_mode && !win::window_exists(target))
-        {
+        if pressed_p >= notes.len() && pressed.is_empty() {
             break;
         }
         let now = Instant::now();
@@ -293,7 +315,10 @@ fn player_loop(
         } else {
             -(effective_start.duration_since(now).as_millis() as i64)
         };
-        let active = win::foreground_window() == target;
+        // Non-global playback already broke out if the target lost foreground.
+        // Global mode intentionally ignores foreground changes and keeps
+        // sending keys to whichever window is currently active.
+        let active = true;
 
         // release held notes near their end
         let due: Vec<GenshinNote> = pressed
@@ -316,17 +341,14 @@ fn player_loop(
             prepare += 1;
         }
 
-        // press due notes
+        // press due notes. Unmapped notes are skipped in the same pass (no
+        // `break`), so a run of skipped notes cannot delay later short notes.
         while pressed_p < notes.len() && delta >= notes[pressed_p].delay {
             let elem = notes[pressed_p];
-            if elem.note.is_none() {
-                pressed_p += 1;
-                break;
-            }
-            if active {
+            pressed_p += 1;
+            if elem.note.is_some() && active {
                 play_note(&mut pressed, &elem);
             }
-            pressed_p += 1;
         }
 
         win::sleep_ms(1);

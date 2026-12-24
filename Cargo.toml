@@ -2,12 +2,13 @@
 name = "domiso-rs"
 version = "1.0.0"
 edition = "2021"
-description = "Rust rewrite of DoMiSo-Universal: auto-play Genshin Impact instruments from numbered musical notation (jianpu)"
+description = "自动弹琴人偶：从简谱（数字谱）解析 MIDI 时间线并自动演奏（原神 / 第五人格）"
 license = "MIT"
 rust-version = "1.80"
+build = "build.rs"
 
 [[bin]]
-name = "Domiso-Genshin"
+name = "自动弹琴人偶"
 path = "src/main.rs"
 
 [dependencies]

@@ -2,7 +2,7 @@
 """Independent reference implementation of the original AHK sheet parser.
 
 This mirrors `DoMiSo.ahk` line by line (not the Rust port) and is used by
-`tools/difftest.py` to differential-test `Domiso-Genshin.exe --dump`.
+`tools/difftest.py` to differential-test `自动弹琴人偶.exe --dump`.
 """
 import json
 import re

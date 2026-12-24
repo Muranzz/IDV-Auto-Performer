@@ -5,6 +5,7 @@
 //! cards, filled / outlined buttons with vector icons) and all labels, buttons,
 //! options, messages and dialogs are in Simplified Chinese.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -287,6 +288,9 @@ impl DomisoApp {
         // `if(midi_device && startup_music){ Notes.Start() }`
         if app.midi_device && app.settings.startup_music {
             app.midi.start();
+            // Keep the Listen/Stop button and status bar in sync with the
+            // playback that actually started.
+            app.is_btn2_playing = app.midi.is_playing();
         }
         app
     }
@@ -406,8 +410,22 @@ impl DomisoApp {
                 };
                 self.show_msg("提示", msg)
             }
+            Err(StartError::ActivateFailed) => {
+                let msg = match game_mode {
+                    GameMode::Genshin => {
+                        "已找到《原神》窗口，但无法将其切换到前台。\n请先手动点击游戏窗口，再按 F9 或点击「播放」。"
+                    }
+                    GameMode::IdentityV => {
+                        "已找到《第五人格》窗口，但无法将其切换到前台。\n请先手动点击游戏窗口，再按 F9 或点击「播放」。"
+                    }
+                };
+                self.show_msg("提示", msg)
+            }
             Err(StartError::SelfFocused) => {
-                // global mode + this window is active: original just returns
+                self.show_msg(
+                    "提示",
+                    "全局模式下请先切换到游戏窗口，再按 F9 开始演奏。",
+                )
             }
         }
     }
@@ -444,7 +462,7 @@ impl DomisoApp {
     fn btn_file_clicked(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("选择谱面文件")
-            .add_filter("DoMiSo 谱面 (*.txt; *.dms)", &["txt", "dms"])
+            .add_filter("自动弹琴人偶谱面 (*.txt; *.dms)", &["txt", "dms"])
             .pick_file()
         {
             self.load_sheet_file(&path);
@@ -454,6 +472,10 @@ impl DomisoApp {
     /// `func_btn_publish:` — write `DoMiSoCipher_<timestamp>.dms` in the exe dir.
     fn btn_publish_clicked(&mut self) {
         if self.sheet_mode != SheetMode::Normal {
+            self.show_msg(
+                "提示",
+                "当前打开的是只读加密谱面，无法再次加密发布。\n请先打开普通谱面（.txt）后再试。",
+            );
             return;
         }
         let pub_txt = self.plain_content.clone();
@@ -464,15 +486,58 @@ impl DomisoApp {
             );
             return;
         }
-        let bytes = encrypt::encrypt_dms(&pub_txt, encrypt::random_key());
+        let bytes = match encrypt::encrypt_dms(&pub_txt, encrypt::random_key()) {
+            Ok(b) => b,
+            Err(e) => {
+                self.show_msg("无法发布", &e);
+                return;
+            }
+        };
         let t = win::local_time();
-        let filename = format!(
-            "DoMiSoCipher_{:04}{:02}{:02}{:02}{:02}{:02}.dms",
+        let base = format!(
+            "DoMiSoCipher_{:04}{:02}{:02}{:02}{:02}{:02}",
             t.year, t.month, t.day, t.hour, t.minute, t.second
         );
-        match std::fs::write(&filename, bytes) {
-            Ok(_) => self.show_msg("发布成功", &format!("已加密发布为【{filename}】")),
-            Err(e) => self.show_msg("错误", &format!("发布失败：{e}")),
+        // Avoid same-second overwrites: foo.dms -> foo_2.dms -> foo_3.dms.
+        let mut path = encrypt::unique_publish_path(Path::new("."), &base);
+        let mut written = false;
+        let mut last_err = String::new();
+        for _ in 0..16 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => match f.write_all(&bytes).and_then(|_| f.flush()) {
+                    Ok(()) => {
+                        written = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        break;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    path = encrypt::unique_publish_path(Path::new("."), &base);
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    break;
+                }
+            }
+        }
+        let filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| base.clone());
+        if written {
+            self.show_msg("发布成功", &format!("已加密发布为【{filename}】"));
+        } else {
+            if last_err.is_empty() {
+                last_err = "同名文件过多，写入失败".to_string();
+            }
+            self.show_msg("错误", &format!("发布失败：{last_err}"));
         }
     }
 
@@ -504,7 +569,7 @@ impl DomisoApp {
         ini.set("setup", "blackKeyMode", &bk_mode.code().to_string());
         ini.set("update", "log", &f.log_level.to_string());
         ini.set("update", "autoupdate", b01(f.auto_update));
-        let _ = ini.save(&self.ini_path);
+        let save_error = ini.save(&self.ini_path).err().map(|e| e.to_string());
         self.settings.non_admin = f.non_admin;
         self.settings.startup_music = f.startup_music;
         self.settings.global_mode = f.global_mode;
@@ -529,6 +594,14 @@ impl DomisoApp {
         );
         // re-parse so the status bar / playback pick up the new key layout
         self.resolve();
+        if let Some(e) = save_error {
+            self.show_msg(
+                "设置保存失败",
+                &format!(
+                    "无法写入 setting.ini：{e}\n\n本次修改仅在当前运行期间生效，请检查程序目录的写入权限或磁盘空间。"
+                ),
+            );
+        }
     }
 
     fn show_msg(&mut self, title: &str, text: &str) {
@@ -541,9 +614,18 @@ impl DomisoApp {
         let mut ini = IniFile::load(&self.ini_path);
         ini.set("update", "inst", &self.instrument.to_string());
         ini.set("update", "ver", meta::VERSION);
-        let _ = ini.save(&self.ini_path);
+        let save_result = ini.save(&self.ini_path);
+        if let Err(e) = &save_result {
+            logging::write(&format!("退出时保存 setting.ini 失败：{e}"), 0);
+        }
         self.hotkey_stop.store(true, Ordering::SeqCst);
         logging::flush();
+        if let Err(e) = save_result {
+            win::message_box_error(
+                "设置保存失败",
+                &format!("退出时无法保存 setting.ini：{e}\n请检查程序目录写入权限或磁盘空间。"),
+            );
+        }
     }
 
     // ------------------------------------------------------------------
@@ -608,6 +690,14 @@ impl DomisoApp {
         if self.is_btn1_playing && !self.genshin.is_playing() {
             self.is_btn1_playing = false;
         }
+        if let Some(err) = logging::take_error() {
+            self.show_msg(
+                "日志写入失败",
+                &format!(
+                    "无法写入 domiso.log：{err}\n\n日志记录可能不完整，请检查程序目录的写入权限或磁盘空间。"
+                ),
+            );
+        }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -661,7 +751,7 @@ impl DomisoApp {
             origin + egui::vec2(34.0, 66.0),
             Align2::LEFT_CENTER,
             format!(
-                "DoMiSo · 原神 / 第五人格 · v{}",
+                "原神 / 第五人格 · v{}",
                 meta::VERSION
             ),
             FontId::new(12.0, FontFamily::Proportional),
@@ -1131,7 +1221,7 @@ impl DomisoApp {
             p.text(
                 egui::pos2(r.left(), y),
                 Align2::LEFT_TOP,
-                "调整 DoMiSo 的运行偏好",
+                "调整自动弹琴人偶的运行偏好",
                 FontId::new(12.0, prop.clone()),
                 TEXT_MUTED,
             );
@@ -1298,7 +1388,7 @@ impl DomisoApp {
                 row(y),
                 &mut form.auto_update,
                 "自动更新",
-                "每天检查一次 GitHub 上的新版本",
+                "每天检查一次更新（需先在 setting.ini 的 [update] feed 配置可用更新源）",
             );
             y += 58.0;
             toggle_row(
@@ -1307,7 +1397,7 @@ impl DomisoApp {
                 row(y),
                 &mut form.global_mode,
                 "全局模式",
-                "切到其他窗口时仍继续演奏（需用热键启动）",
+                "切到其他窗口仍继续发送按键（需用 F9 启动）",
             );
             y += 58.0;
             toggle_row(

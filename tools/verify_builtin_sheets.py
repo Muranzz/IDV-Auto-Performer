@@ -10,7 +10,7 @@ For each recipe:
        - Identity V mode with 15 black keys enabled (36-key layout);
   3. compare event count, delays, durations, keys and fit counts.
 
-Usage: python tools/verify_builtin_sheets.py [path/to/Domiso-Genshin.exe]
+Usage: python tools/verify_builtin_sheets.py [path/to/自动弹琴人偶.exe]
 """
 import json
 import os
@@ -80,7 +80,7 @@ GENSHIN_MAP = {
 # Identity V full 36-key layout (black keys enabled) from src/sheet.rs.
 IDV_MAP = {
     48: ",", 49: "l", 50: ".", 51: ";", 52: "/", 53: "i", 54: "9",
-    55: "o", 56: "0", 57: "p", 58: "-", 59: "]",
+    55: "o", 56: "0", 57: "p", 58: "-", 59: "[",
     60: "z", 61: "s", 62: "x", 63: "d", 64: "c", 65: "v", 66: "g",
     67: "b", 68: "h", 69: "n", 70: "j", 71: "m",
     72: "q", 73: "2", 74: "w", 75: "3", 76: "e", 77: "r", 78: "5",
@@ -157,7 +157,7 @@ def dump(exe, sheet, flags):
 
 def main():
     exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        ROOT, "target", "release", "Domiso-Genshin.exe")
+        ROOT, "target", "release", "自动弹琴人偶.exe")
     exe = os.path.abspath(exe)
     failures = []
     for recipe in RECIPES:
