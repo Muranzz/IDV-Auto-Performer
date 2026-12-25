@@ -82,30 +82,6 @@ fn library_menu(
     choice
 }
 
-/// Greedy line-breaking over atomic display unit widths (in unit-index order).
-/// 简谱仅在完整音组之间换行。
-pub(super) fn pack_unit_indices(unit_widths: &[f32], max_w: f32, gap_w: f32) -> Vec<Vec<usize>> {
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut cur: Vec<usize> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    for (u, &w) in unit_widths.iter().enumerate() {
-        let w = w.max(0.0);
-        let needed = if cur.is_empty() { w } else { cur_w + gap_w + w };
-        if cur.is_empty() || needed <= max_w {
-            cur.push(u);
-            cur_w = needed;
-        } else {
-            rows.push(std::mem::take(&mut cur));
-            cur.push(u);
-            cur_w = w;
-        }
-    }
-    if !cur.is_empty() {
-        rows.push(cur);
-    }
-    rows
-}
-
 #[cfg(test)]
 fn upcoming_keys_at(notes: &[crate::sheet::PlayNote], pos_ms: i64) -> Vec<char> {
     practice::KeyIndex::new(notes).upcoming(pos_ms)
@@ -2004,7 +1980,7 @@ impl AssistantApp {
                     .practice
                     .range_ms(self.parsed.duration_ms, &self.parsed.score);
                 let options = self.settings.cues;
-                let mut cues = if transport_live {
+                let cues = if transport_live {
                     self.keys.configured_cues(
                         pos_ms,
                         range,
@@ -2015,6 +1991,32 @@ impl AssistantApp {
                 } else {
                     practice::KeyCues::default()
                 };
+                let mode_rect = Rect::from_min_size(
+                    egui::pos2(ruler_rect.right() - 115., ruler_rect.top() + 4.),
+                    egui::vec2(106., 23.),
+                );
+                if !blocked {
+                    if let Some(idx) = draw_segmented_themed(
+                        ui,
+                        &p,
+                        "follow_notation",
+                        mode_rect,
+                        &crate::score_view::FOLLOW_MODE_LABELS,
+                        Some(self.follow_text_mode.index()),
+                        &t,
+                    ) {
+                        let new_mode = crate::score_view::FollowTextMode::from_index(idx);
+                        if self.follow_text_mode != new_mode {
+                            self.follow_text_mode = new_mode;
+                            self.follow_last_mi = None;
+                            let mut ini = IniFile::load(&self.ini_path);
+                            ini.set("ui", "followTextMode", new_mode.ini_str());
+                            if let Err(e) = ini.save(&self.ini_path) {
+                                logging::write(&format!("无法保存跟谱模式：{e}"), 1);
+                            }
+                        }
+                    }
+                }
                 let right_ruler_txt = if !options.ruler {
                     String::new()
                 } else if transport_live {
@@ -2038,18 +2040,14 @@ impl AssistantApp {
                     }
                     label
                 } else if self.settings.view.click_seek {
-                    format!("{}模式 · 点击音符定位", self.follow_text_mode.label())
+                    "点击音符定位".to_owned()
                 } else {
-                    self.follow_text_mode.label().to_owned()
+                    String::new()
                 };
-                if options.position == 2 {
-                    cues.next_at = None;
-                    cues.next.clear();
-                }
-                let button_w =
-                    if self.follow_text_mode == crate::score_view::FollowTextMode::ScoreStyle {
+                let button_w = 112.
+                    + if self.follow_text_mode == crate::score_view::FollowTextMode::ScoreStyle {
                         let button = Rect::from_min_size(
-                            egui::pos2(ruler_rect.right() - 90., ruler_rect.top() + 4.),
+                            egui::pos2(mode_rect.left() - 86., ruler_rect.top() + 4.),
                             egui::vec2(80., 23.),
                         );
                         if draw_button(
@@ -2139,24 +2137,28 @@ impl AssistantApp {
                 let mode = self.follow_text_mode;
                 let width = grid_rect.width().floor() as u32;
                 let slot = &mut self.previews[mode.index()];
-                if slot.as_ref().map(|s| s.0) != Some(width) {
+                let stacked =
+                    self.stack_chords && mode == crate::score_view::FollowTextMode::ScoreStyle;
+                if slot.as_ref().map(|s| (s.0, s.1)) != Some((width, stacked)) {
                     *slot = Some((
                         width,
-                        Arc::new(crate::score_view::from_score(
+                        stacked,
+                        Arc::new(crate::score_view::layout(
                             &self.parsed.score,
                             mode,
                             width as f32,
                             usize::MAX,
+                            stacked,
                         )),
                     ));
                     self.follow_last_mi = None;
                     self.follow_grid = None;
                 }
-                let score_preview = Arc::clone(&slot.as_ref().unwrap().1);
+                let score_preview = Arc::clone(&slot.as_ref().unwrap().2);
                 let measures = &score_preview.measures;
                 let has_cursor =
                     transport_live || self.cursor_selected || self.practice.idle_cursor_ms > 0;
-                let (cur_mi, hl_span_cur, cur_is_rest) = if has_cursor {
+                let (cur_mi, hl_span_cur, _) = if has_cursor {
                     score_preview.follow_at(pos_ms)
                 } else {
                     (usize::MAX, None, false)
@@ -2193,7 +2195,6 @@ impl AssistantApp {
                     );
                 } else {
                     let mode_now = self.follow_text_mode;
-                    let is_staff_mode = mode_now == crate::score_view::FollowTextMode::Staff;
                     ui.scope_builder(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
                         ui.set_clip_rect(grid_rect);
                         egui::ScrollArea::vertical()
@@ -2243,68 +2244,16 @@ impl AssistantApp {
                                         continue;
                                     }
                                     let is_cur = mi == cur_mi && cur_mi != usize::MAX;
-                                    let live_cur = !is_staff_mode
-                                        && is_cur
-                                        && transport_live
-                                        && hl_span_cur.is_some()
-                                        && !cur_is_rest;
-                                    let base_card_bg = lerp_color(
-                                        t.paper,
-                                        Color32::WHITE,
-                                        if t.is_dark { 0.30 } else { 0.55 },
-                                    );
-                                    let card_bg = if live_cur {
-                                        lerp_color(
-                                            t.paper,
-                                            t.accent,
-                                            if t.is_dark { 0.18 } else { 0.10 },
-                                        )
-                                    } else {
-                                        base_card_bg
-                                    };
                                     let card_p =
                                         ui.painter().with_clip_rect(cr.intersect(grid_rect));
-                                    card_p.rect_filled(cr, Rounding::same(6.0), card_bg);
-                                    let (border_col, border_w) = if live_cur {
-                                        (t.accent, 1.5_f32)
-                                    } else if is_cur && !is_staff_mode {
-                                        (t.gold, 1.3_f32)
-                                    } else {
-                                        (lerp_color(base_card_bg, t.paper_ink, 0.10), 1.0_f32)
-                                    };
-                                    // Inset stroke by half its width (+0.5px) so the
-                                    // outer arc sits wholly inside cr and its clip
-                                    // rect — clean rounded corners, no outer spikes.
-                                    let b_inset = border_w * 0.5 + 0.5;
-                                    card_p.rect_stroke(
-                                        cr.shrink(b_inset),
-                                        Rounding::same((6.0 - b_inset).max(1.0)),
-                                        Stroke::new(border_w, border_col),
-                                    );
-
-                                    let num_col = if live_cur {
-                                        t.accent
-                                    } else if is_cur && !is_staff_mode {
-                                        t.gold
-                                    } else {
-                                        t.paper_muted
-                                    };
+                                    let base_card_bg = t.paper;
                                     card_p.text(
-                                        egui::pos2(cr.left() + 10.0, cr.top() + 6.0),
+                                        egui::pos2(cr.left() + 10., cr.top() + 4.),
                                         Align2::LEFT_TOP,
-                                        format!(
-                                            "{:02}",
-                                            if mode_now == crate::score_view::FollowTextMode::KeyMap
-                                            {
-                                                mi + 1
-                                            } else {
-                                                m.bar_number
-                                            }
-                                        ),
-                                        FontId::new(10.0, mono.clone()),
-                                        num_col,
+                                        m.bar_number.to_string(),
+                                        FontId::new(11., mono.clone()),
+                                        if is_cur { t.accent } else { t.paper_muted },
                                     );
-
                                     let mut targets = ScoreTargets::default();
                                     if let Some(pm) = score_preview.measures.get(mi) {
                                         let card_hl = if is_cur {
@@ -2327,22 +2276,6 @@ impl AssistantApp {
                                                     prop.clone(),
                                                 );
                                             }
-                                            crate::score_view::FollowTextMode::KeyMap => {
-                                                draw_keymap_measure_card(
-                                                    &card_p,
-                                                    &mut targets,
-                                                    &cues,
-                                                    cr,
-                                                    &card.strips,
-                                                    pm,
-                                                    card_hl,
-                                                    transport_live,
-                                                    is_cur && cur_is_rest,
-                                                    base_card_bg,
-                                                    &t,
-                                                    mono.clone(),
-                                                );
-                                            }
                                             crate::score_view::FollowTextMode::ScoreStyle => {
                                                 draw_jianpu_measure_card(
                                                     &card_p,
@@ -2350,60 +2283,20 @@ impl AssistantApp {
                                                     cr,
                                                     pm,
                                                     card_hl,
-                                                    transport_live,
-                                                    cur_is_rest,
-                                                    base_card_bg,
                                                     &t,
-                                                    prop.clone(),
-                                                    mono.clone(),
                                                     self.stack_chords,
                                                 );
                                             }
                                         }
                                     }
 
-                                    let tip = if is_staff_mode {
-                                        score_preview
-                                            .measures
-                                            .get(mi)
-                                            .map(|pm| {
-                                                if pm.raw_source.is_empty() {
-                                                    format!(
-                                                        "五线谱（固定 8 拍/行） · {}",
-                                                        pm.staff_key_label
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "原谱：{}\n五线谱 · {}（8 拍谱表系统）",
-                                                        pm.raw_source, pm.staff_key_label
-                                                    )
-                                                }
-                                            })
-                                            .unwrap_or_else(|| m.text.clone())
-                                    } else {
-                                        score_preview
-                                            .measures
-                                            .get(mi)
-                                            .map(|pm| {
-                                                let label = match mode_now {
-                                                    crate::score_view::FollowTextMode::KeyMap => {
-                                                        "按键映射 · 自适应短句"
-                                                    }
-                                                    _ => "简谱 · 4 小节节段",
-                                                };
-                                                if pm.raw_source.is_empty()
-                                                    || pm.raw_source == pm.text
-                                                {
-                                                    format!("{}\n{}", label, pm.text)
-                                                } else {
-                                                    format!(
-                                                        "原谱：{}\n{}\n显示：{}",
-                                                        pm.raw_source, label, pm.text
-                                                    )
-                                                }
-                                            })
-                                            .unwrap_or_else(|| m.text.clone())
-                                    };
+                                    let tip = format!(
+                                        "{} · {} · 第 {} 小节\n{}",
+                                        mode_now.label(),
+                                        m.staff_key_label,
+                                        m.bar_number,
+                                        m.raw_source
+                                    );
                                     let response = ui.interact(
                                         cr,
                                         ui.id().with(("measure_card", mode_now.index(), mi)),
@@ -3271,8 +3164,7 @@ impl AssistantApp {
                 egui::pos2(rr, card.bottom() - 10.0),
             );
             let cues = if has_selection && (playing_game || playing_preview) {
-                let mut options = self.settings.cues;
-                options.predict &= options.position != 1;
+                let options = self.settings.cues;
                 self.keys.configured_cues(
                     pos_ms,
                     (sec_s, sec_e),
@@ -3731,95 +3623,8 @@ mod stage_tests {
     }
 
     #[test]
-    fn dense_key_cards_keep_all_caps_visible_and_highlight_overflow_as_one_chord() {
-        use crate::score_view::{from_score, FollowTextMode::KeyMap};
-        let ctx = egui::Context::default();
-        setup_fonts(&ctx);
-        let chord = ["-", "", "+"]
-            .map(|octave| {
-                "1 1# 2 2# 3 4 4# 5 5# 6 6# 7"
-                    .split_whitespace()
-                    .map(|n| format!("{octave}{n}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .join(" ");
-        let p = parse_sheet(
-            &format!(
-                "( {chord} ) | {} | 1/ 2/ 3/ 4/ | {{ 1 2 3 }} -------1 | ( {chord} )",
-                "( -1 -3 1 2 3 4 5 +1 )// ".repeat(6)
-            ),
-            0,
-        );
-        for width in [176., 380., 560., 699., 700., 840., 1150.] {
-            let v = from_score(&p.score, KeyMap, width, usize::MAX);
-            let grid = follow_grid::FollowGrid::new(&v, KeyMap, width - 10., false);
-            let (last, span, _) = v.follow_at(p.duration_ms - 1);
-            assert_eq!(last + 1, grid.cards.len());
-            assert!(span.is_some());
-            assert!(grid.visible(grid.height - 64., grid.height).contains(&last));
-            if width < 1000. {
-                assert!(grid.cards[0].strips.len() > 1);
-                assert!(grid.cards[0].rect.height() > 64.);
-            }
-            for (i, card) in grid.cards.iter().enumerate() {
-                let m = &v.measures[i];
-                assert!(card.rect.right() <= width - 9.99);
-                assert!(grid
-                    .visible(card.rect.top(), card.rect.bottom())
-                    .contains(&i));
-                let indices = card.strips.iter().flat_map(|s| s.start..=s.end);
-                assert!(indices.eq(0..m.text.split_whitespace().count()));
-                let first = &m.groups[0];
-                let hl = Some((first.tok_start, first.tok_end));
-                let r = Rect::from_min_size(egui::pos2(50., 50.), card.rect.size());
-                for theme in [UiTheme::ManorDark, UiTheme::WarmPaper] {
-                    let t = palette(theme);
-                    let mut targets = ScoreTargets::default();
-                    let out = ctx.run(egui::RawInput::default(), |ctx| {
-                        draw_keymap_measure_card(
-                            &ctx.debug_painter(),
-                            &mut targets,
-                            &practice::KeyCues::default(),
-                            r,
-                            &card.strips,
-                            m,
-                            hl,
-                            true,
-                            first.is_rest,
-                            t.paper,
-                            &t,
-                            FontFamily::Monospace,
-                        );
-                    });
-                    let mut lit = 0;
-                    for shape in out.shapes {
-                        let bounds = shape.shape.visual_bounding_rect();
-                        assert!(
-                            r.contains_rect(bounds),
-                            "width={width} {bounds:?} outside {r:?}, {}",
-                            m.text
-                        );
-                        if matches!(shape.shape, egui::Shape::Rect(ref rect) if rect.fill == t.accent)
-                        {
-                            lit += 1;
-                        }
-                    }
-                    if i == 0 || i == last {
-                        assert_eq!(lit, 36);
-                        assert_eq!(targets.0.len(), card.strips.len());
-                        for (bounds, _) in &targets.0 {
-                            assert_eq!(targets.at(bounds.center()), Some(first.start_ms as i64));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn all_score_modes_seek_at_actual_drawn_positions_and_preview_only_attacks() {
-        use crate::score_view::{from_score, FollowTextMode::*};
+        use crate::score_view::FollowTextMode::*;
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
         let p = parse_sheet(
@@ -3830,22 +3635,16 @@ mod stage_tests {
         let t = palette(UiTheme::ManorDark);
         assert_eq!(cues.next_at, Some(1000));
         assert_eq!(cues.next, ['B']);
-        for (mode, stack) in [
-            (Staff, false),
-            (KeyMap, false),
-            (ScoreStyle, false),
-            (ScoreStyle, true),
-        ] {
+        for (mode, stack) in [(Staff, false), (ScoreStyle, false), (ScoreStyle, true)] {
             for width in [380., 840.] {
-                let v = from_score(&p.score, mode, width, usize::MAX);
+                let v = crate::score_view::layout(&p.score, mode, width, usize::MAX, stack);
                 let grid = follow_grid::FollowGrid::new(&v, mode, width, stack);
                 let mut found = Vec::new();
-                let mut cue_colors = [0; 3];
                 for (i, m) in v.measures.iter().enumerate() {
                     let card = &grid.cards[i];
                     let rect = card.rect.translate(egui::vec2(10., 30.));
                     let mut hits = ScoreTargets::default();
-                    let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
                         let paint = ctx.debug_painter();
                         let hl = v.active_on(i, 500);
                         match mode {
@@ -3859,34 +3658,9 @@ mod stage_tests {
                                 &t,
                                 FontFamily::Proportional,
                             ),
-                            KeyMap => draw_keymap_measure_card(
-                                &paint,
-                                &mut hits,
-                                &cues,
-                                rect,
-                                &card.strips,
-                                m,
-                                hl,
-                                true,
-                                false,
-                                t.paper,
-                                &t,
-                                FontFamily::Monospace,
-                            ),
-                            ScoreStyle => draw_jianpu_measure_card(
-                                &paint,
-                                &mut hits,
-                                rect,
-                                m,
-                                hl,
-                                true,
-                                false,
-                                t.paper,
-                                &t,
-                                FontFamily::Proportional,
-                                FontFamily::Monospace,
-                                stack,
-                            ),
+                            ScoreStyle => {
+                                draw_jianpu_measure_card(&paint, &mut hits, rect, m, hl, &t, stack)
+                            }
                         }
                     });
                     assert_eq!(hits.0.len(), m.groups.len());
@@ -3894,27 +3668,8 @@ mod stage_tests {
                         assert_eq!(hits.at(r.center()), Some(*at));
                         found.push(*at);
                     }
-                    if mode == KeyMap {
-                        for shape in output.shapes {
-                            if let egui::Shape::Rect(r) = shape.shape {
-                                for (j, col) in [
-                                    t.accent,
-                                    lerp_color(Color32::WHITE, t.accent, 0.32),
-                                    lerp_color(Color32::WHITE, t.gold, 0.28),
-                                ]
-                                .iter()
-                                .enumerate()
-                                {
-                                    cue_colors[j] += usize::from(r.fill == *col);
-                                }
-                            }
-                        }
-                    }
                 }
                 assert_eq!(found, [0, 500, 1000, 1500, 2000, 2333, 2667, 3000]);
-                if mode == KeyMap {
-                    assert_eq!(cue_colors, [1, 1, 1]);
-                }
             }
         }
     }
@@ -3955,23 +3710,15 @@ mod stage_tests {
                         .all(|(a, b)| a.shape.visual_bounding_rect()
                             == b.shape.visual_bounding_rect())
                 );
-                if event.is_rest {
-                    assert!(live
-                        .iter()
-                        .any(|s| matches!(&s.shape,egui::Shape::Circle(c) if c.fill == t.gold)));
-                } else {
-                    let accent = egui::epaint::PathStroke::new(1_f32, t.accent).color;
-                    assert!(live.iter().any(|s| {
-                        matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.stroke.color == accent)
-                    }));
-                }
+                let color = if event.is_rest { t.gold } else { t.accent };
+                assert!(live.iter().any(|s|matches!(&s.shape,egui::Shape::Text(text) if text.galley.job.sections.iter().any(|s|s.format.color==color))));
             }
         }
     }
 
     #[test]
     fn engraved_bounds_dark_light_narrow_and_wide() {
-        use crate::score_view::{from_score, FollowTextMode::*};
+        use crate::score_view::FollowTextMode::*;
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
         let p=parse_sheet("meter=4/4\n1=C\n( -1 1 3 +7 )/ ( & -1 4 6 )// -------1/ 1# 1 1. | { 3 4 5 } 1/// 2//// 3// 4// 5/ 6/ 7/",0);
@@ -3979,16 +3726,10 @@ mod stage_tests {
             let t = palette(theme);
             for width in [380., 840.] {
                 for (mode, stack) in [(Staff, false), (ScoreStyle, false), (ScoreStyle, true)] {
-                    let v = from_score(&p.score, mode, width, usize::MAX);
-                    let h = if mode == Staff {
-                        112.
-                    } else if stack {
-                        62. + 30. * (v.stack_size - 1) as f32
-                    } else {
-                        62.
-                    };
-                    let r = Rect::from_min_size(egui::pos2(50., 50.), egui::vec2(width, h));
-                    for m in &v.measures {
+                    let v = crate::score_view::layout(&p.score, mode, width, usize::MAX, stack);
+                    let grid = follow_grid::FollowGrid::new(&v, mode, width, stack);
+                    for (m, card) in v.measures.iter().zip(&grid.cards) {
+                        let r = Rect::from_min_size(egui::pos2(50., 50.), card.rect.size());
                         let out = ctx.run(egui::RawInput::default(), |ctx| {
                             let paint = ctx.debug_painter();
                             let hl = Some((m.groups[0].tok_start, m.groups[0].tok_end));
@@ -4010,12 +3751,7 @@ mod stage_tests {
                                     r,
                                     m,
                                     hl,
-                                    true,
-                                    false,
-                                    t.paper,
                                     &t,
-                                    FontFamily::Proportional,
-                                    FontFamily::Monospace,
                                     stack,
                                 );
                             }
@@ -4120,21 +3856,6 @@ mod stage_tests {
         assert_eq!(upcoming_keys_at(&notes, 101), vec!['X']);
         assert!(upcoming_keys_at(&notes, 400).is_empty());
     }
-
-    #[test]
-    fn pack_unit_indices_never_splits_or_drops_units() {
-        // 5 units of 20px, gap 10px: row capacity 85px fits 3 units (20+10+20+10+20 = 80).
-        let widths = [20.0, 20.0, 20.0, 20.0, 20.0];
-        let rows = pack_unit_indices(&widths, 85.0, 10.0);
-        assert_eq!(rows, vec![vec![0, 1, 2], vec![3, 4]]);
-        // Wide atomic chord unit wider than max_w sits alone on its row and is never dropped.
-        let wide = pack_unit_indices(&[40.0, 140.0, 30.0], 100.0, 10.0);
-        assert_eq!(wide, vec![vec![0], vec![1], vec![2]]);
-        assert!(pack_unit_indices(&[], 100.0, 10.0).is_empty());
-        // Narrow KeyMap card wraps chord/multiplet units as whole blocks.
-        let wrapped = pack_unit_indices(&[80.0, 50.0, 45.0], 130.0, 8.0);
-        assert_eq!(wrapped, vec![vec![0], vec![1, 2]]);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4191,247 +3912,39 @@ fn staff_catmull_rom(pts: &[(f32, f32)], origin: egui::Pos2, samples: usize) -> 
     out
 }
 
-fn draw_treble_clef(p: &egui::Painter, cx: f32, gy: f32, col: egui::Color32) {
-    // Spine descending from the top loop into the bottom tail hook.
-    let spine = staff_catmull_rom(
-        &[
-            (1.0, -39.0),
-            (2.2, -22.0),
-            (1.8, -4.0),
-            (1.0, 10.0),
-            (3.5, 17.5),
-            (7.5, 16.0),
-            (5.0, 11.0),
-        ],
-        egui::pos2(cx, gy),
-        10,
+/// Bravura 的一个谱间距为四分之一 em。
+/// 用字形基线定位，避免把高音谱号、降号的视觉中心误当成音高锚点。
+fn music_symbol(p: &egui::Painter, symbol: char, x: f32, y: f32, space: f32, color: Color32) {
+    let g = p.layout_no_wrap(
+        symbol.to_string(),
+        FontId::new(space * 4., FontFamily::Name("Bravura".into())),
+        color,
     );
-    staff_polyline(p, spine, 2.0, col);
-    // Upper hook + wide belly enclosing the G line + inner spiral.
-    let loop_pts = staff_catmull_rom(
-        &[
-            (-3.5, -40.0),
-            (0.5, -45.5),
-            (5.5, -43.0),
-            (6.5, -35.0),
-            (2.5, -25.0),
-            (-3.5, -17.0),
-            (-9.5, -10.0),
-            (-11.0, -1.0),
-            (-7.5, 7.0),
-            (0.0, 9.5),
-            (7.5, 7.0),
-            (9.5, 0.5),
-            (5.5, -4.5),
-            (-1.5, -3.5),
-            (-4.0, 1.5),
-            (0.0, 3.0),
-        ],
-        egui::pos2(cx, gy),
-        8,
-    );
-    staff_polyline(p, loop_pts, 2.1, col);
+    if let Some(first) = g.rows.first().and_then(|row| row.glyphs.first()) {
+        p.galley(egui::pos2(x - g.size().x * 0.5, y - first.pos.y), g, color);
+    }
 }
 
-fn draw_sharp_glyph(p: &egui::Painter, x: f32, y: f32, col: egui::Color32) {
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 2.0, y - 6.0), egui::pos2(x - 3.0, y + 6.0)],
-        1.2,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x + 2.2, y - 6.0), egui::pos2(x + 1.2, y + 6.0)],
-        1.2,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 4.5, y - 1.8), egui::pos2(x + 4.5, y - 3.0)],
-        1.9,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 4.5, y + 2.6), egui::pos2(x + 4.5, y + 1.4)],
-        1.9,
-        col,
-    );
-}
-
-fn draw_flat_glyph(p: &egui::Painter, x: f32, y: f32, col: egui::Color32) {
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 1.5, y - 7.5), egui::pos2(x - 1.5, y + 5.0)],
-        1.3,
-        col,
-    );
-    let belly = staff_catmull_rom(
-        &[(-1.5, -1.5), (2.8, 0.2), (2.8, 3.6), (-1.5, 5.0)],
-        egui::pos2(x, y),
-        6,
-    );
-    staff_polyline(p, belly, 1.4, col);
-}
-
-fn draw_natural_glyph(p: &egui::Painter, x: f32, y: f32, col: egui::Color32) {
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 2.4, y - 6.0), egui::pos2(x - 2.4, y + 4.0)],
-        1.3,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x + 2.4, y - 4.0), egui::pos2(x + 2.4, y + 6.0)],
-        1.3,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 2.4, y - 2.2), egui::pos2(x + 2.4, y - 3.4)],
-        1.7,
-        col,
-    );
-    staff_polyline(
-        p,
-        vec![egui::pos2(x - 2.4, y + 2.8), egui::pos2(x + 2.4, y + 1.6)],
-        1.7,
-        col,
-    );
-}
-
-fn draw_staff_accidental(p: &egui::Painter, acc: i32, x: f32, y: f32, col: egui::Color32) {
+fn accidental_symbol(acc: i32) -> char {
     match acc {
-        1 => draw_sharp_glyph(p, x, y, col),
-        -1 => draw_flat_glyph(p, x, y, col),
-        2 => draw_natural_glyph(p, x, y, col),
-        3 => {
-            for d in [-1., 1.] {
-                p.line_segment(
-                    [
-                        egui::pos2(x - 3., y - 3. * d),
-                        egui::pos2(x + 3., y + 3. * d),
-                    ],
-                    egui::Stroke::new(2_f32, col),
-                );
-            }
-        }
-        -3 => {
-            draw_flat_glyph(p, x - 5., y, col);
-            draw_flat_glyph(p, x, y, col);
-        }
-        _ => {}
+        -3 => '\u{e264}',
+        -1 => '\u{e260}',
+        1 => '\u{e262}',
+        3 => '\u{e263}',
+        _ => '\u{e261}',
     }
 }
 
-fn draw_notehead(
-    p: &egui::Painter,
-    center: egui::Pos2,
-    hollow: bool,
-    fill_bg: egui::Color32,
-    col: egui::Color32,
-) {
-    let mut pts = Vec::with_capacity(20);
-    let rot = -0.22_f32;
-    let (cr, sr) = (rot.cos(), rot.sin());
-    for i in 0..20 {
-        let a = (i as f32 / 20.0) * std::f32::consts::TAU;
-        let (ux, uy) = (5.1 * a.cos(), 3.6 * a.sin());
-        pts.push(egui::pos2(
-            center.x + ux * cr - uy * sr,
-            center.y + ux * sr + uy * cr,
-        ));
-    }
-    let stroke =
-        egui::epaint::PathStroke::new(if hollow { 1.5_f32 } else { 0.5_f32 }, col).middle();
-    let fill = if hollow { fill_bg } else { col };
-    p.add(egui::Shape::Path(egui::epaint::PathShape {
-        points: pts,
-        closed: true,
-        fill,
-        stroke,
-    }));
-}
-
-fn draw_staff_rest(
-    p: &egui::Painter,
-    ex: f32,
-    mid_y: f32,
-    top_line: f32,
-    line_sp: f32,
-    rhythm: crate::score_view::Rhythm,
-    col: egui::Color32,
-) {
-    let dur_beats = rhythm.base;
-    if rhythm.flags > 0 {
-        let n = rhythm.flags;
-        let y = mid_y - 5. - (n as f32 - 1.) * 3.;
-        let x = ex + 4.;
-        p.line_segment(
-            [
-                egui::pos2(x, y),
-                egui::pos2(x - 5., y + 13. + (n - 1) as f32 * 5.),
-            ],
-            egui::Stroke::new(1.5_f32, col),
-        );
-        for k in 0..n {
-            let yy = y + k as f32 * 5.;
-            let xx = x - k as f32 * 0.8;
-            p.circle_filled(egui::pos2(xx - 6., yy), 2., col);
-            staff_polyline(
-                p,
-                vec![
-                    egui::pos2(xx - 6., yy + 1.),
-                    egui::pos2(xx - 3., yy + 2.),
-                    egui::pos2(xx, yy),
-                ],
-                1.35,
-                col,
-            );
-        }
-    } else if dur_beats >= 3.5 {
-        // Whole-bar rest hangs below the fourth line from bottom.
-        let y = top_line + line_sp;
-        p.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(ex - 5.5, y), egui::pos2(ex + 5.5, y + 4.2)),
-            0.5,
-            col,
-        );
-    } else if dur_beats >= 1.6 {
-        // Half rest sits on the middle line.
-        p.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(ex - 5.5, mid_y - 4.2),
-                egui::pos2(ex + 5.5, mid_y),
-            ),
-            0.5,
-            col,
-        );
-    } else {
-        // Quarter-style rest lightning silhouette.
-        let pts = staff_catmull_rom(
-            &[
-                (-2.5, -10.5),
-                (2.5, -9.0),
-                (-1.5, -2.5),
-                (3.5, -1.0),
-                (-2.0, 6.0),
-                (0.5, 8.5),
-                (-2.5, 11.0),
-            ],
-            egui::pos2(ex, mid_y),
-            5,
-        );
-        staff_polyline(p, pts, 2.3, col);
-        staff_polyline(
+fn meter_digits(p: &egui::Painter, num: u8, x: f32, y: f32, sp: f32, col: Color32) {
+    let digits = num.to_string();
+    for (i, digit) in digits.bytes().enumerate() {
+        let dx = (i as f32 - (digits.len() - 1) as f32 * 0.5) * sp * 1.56;
+        music_symbol(
             p,
-            vec![
-                egui::pos2(ex - 2.8, mid_y - 9.5),
-                egui::pos2(ex + 2.8, mid_y - 7.5),
-            ],
-            3.2,
+            char::from_u32(0xe080 + (digit - b'0') as u32).unwrap(),
+            x + dx,
+            y,
+            sp,
             col,
         );
     }
@@ -4491,18 +4004,9 @@ fn draw_staff_measure_card(
     }
 
     let ks_abs = m.staff_key_sig.unsigned_abs().min(7) as f32;
-    let music_left = cr.left() + 52.0 + ks_abs * 8.5 + if m.meter.is_some() { 19. } else { 0. };
-    if let Some((n, d)) = m.meter {
-        for (num, y) in [(n, mid_y - line_sp), (d, mid_y + line_sp)] {
-            p.text(
-                egui::pos2(music_left - 14., y),
-                egui::Align2::CENTER_CENTER,
-                num.to_string(),
-                egui::FontId::new(13., font.clone()),
-                t.paper_ink,
-            );
-        }
-    }
+    let meter = m.meter.filter(|_| m.show_meter);
+    let meter_width = meter.map_or(0., |(n, d)| if n.max(d) > 9 { 32. } else { 21. });
+    let music_left = cr.left() + 50.0 + ks_abs * 8.5 + meter_width;
     let music_right = cr.right() - 26.0;
     let xs: Vec<f32> = events
         .iter()
@@ -4523,18 +4027,14 @@ fn draw_staff_measure_card(
     };
 
     // 五线谱只给当前音符和休止符着色，保留原有符头、符干和加线轮廓。
-    let line_col = lerp_color(
-        base_card_bg,
-        t.paper_ink,
-        if t.is_dark { 0.55 } else { 0.48 },
-    );
+    let line_col = lerp_color(base_card_bg, t.paper_ink, 0.70);
     let l_left = cr.left() + 10.0;
     let l_right = cr.right() - 12.0;
     for k in 0..5 {
         let y = top_line + k as f32 * line_sp;
         p.line_segment(
             [egui::pos2(l_left, y), egui::pos2(l_right, y)],
-            egui::Stroke::new(1.0_f32, line_col),
+            egui::Stroke::new(0.85_f32, line_col),
         );
     }
     for &bf in &m.staff_bar_fracs {
@@ -4551,61 +4051,54 @@ fn draw_staff_measure_card(
         ],
         egui::Stroke::new(1.2_f32, line_col),
     );
-    p.line_segment(
-        [
-            egui::pos2(l_right - 3.0, top_line),
-            egui::pos2(l_right - 3.0, bottom_line),
-        ],
-        egui::Stroke::new(1.0_f32, line_col),
-    );
-    p.line_segment(
-        [
-            egui::pos2(l_right, top_line),
-            egui::pos2(l_right, bottom_line),
-        ],
-        egui::Stroke::new(2.4_f32, t.paper_ink),
-    );
-
-    // Treble clef and key signature.
-    let clef_col = t.paper_ink;
-    draw_treble_clef(p, cr.left() + 28.0, bottom_line - line_sp, clef_col);
-    if m.staff_key_sig > 0 {
-        const SHARP_STEPS: [i32; 7] = [8, 5, 9, 6, 3, 7, 4];
-        for (i, &st) in SHARP_STEPS
-            .iter()
-            .take((m.staff_key_sig as usize).min(7))
-            .enumerate()
-        {
-            let sx = cr.left() + 46.0 + i as f32 * 8.5;
-            draw_sharp_glyph(p, sx, staff_step_y(bottom_line, line_sp, st), clef_col);
+    if m.ends_bar {
+        if m.final_line {
+            p.line_segment(
+                [
+                    egui::pos2(l_right - 4., top_line),
+                    egui::pos2(l_right - 4., bottom_line),
+                ],
+                Stroke::new(1_f32, t.paper_ink),
+            );
         }
-    } else if m.staff_key_sig < 0 {
-        const FLAT_STEPS: [i32; 7] = [4, 7, 3, 6, 2, 5, 1];
-        for (i, &st) in FLAT_STEPS
-            .iter()
-            .take(((-m.staff_key_sig) as usize).min(7))
-            .enumerate()
-        {
-            let sx = cr.left() + 47.0 + i as f32 * 8.5;
-            draw_flat_glyph(p, sx, staff_step_y(bottom_line, line_sp, st), clef_col);
-        }
+        p.line_segment(
+            [
+                egui::pos2(l_right, top_line),
+                egui::pos2(l_right, bottom_line),
+            ],
+            Stroke::new(if m.final_line { 3_f32 } else { 1_f32 }, t.paper_ink),
+        );
+    }
+    music_symbol(
+        p,
+        '\u{e050}',
+        cr.left() + 27.,
+        bottom_line - line_sp,
+        line_sp,
+        t.paper_ink,
+    );
+    let steps = if m.staff_key_sig > 0 {
+        [8, 5, 9, 6, 3, 7, 4]
+    } else {
+        [4, 7, 3, 6, 2, 5, 1]
+    };
+    for (i, st) in steps.into_iter().take(ks_abs as usize).enumerate() {
+        music_symbol(
+            p,
+            accidental_symbol(m.staff_key_sig.signum()),
+            cr.left() + 46. + i as f32 * 8.5,
+            staff_step_y(bottom_line, line_sp, st),
+            line_sp,
+            t.paper_ink,
+        );
+    }
+    if let Some((n, d)) = meter {
+        let x = music_left - meter_width * 0.5 - 3.;
+        meter_digits(p, n, x, mid_y - line_sp, line_sp, t.paper_ink);
+        meter_digits(p, d, x, mid_y + line_sp, line_sp, t.paper_ink);
     }
 
-    // Key label badge at top-right.
-    p.text(
-        egui::pos2(cr.right() - 12.0, cr.top() + 5.0),
-        egui::Align2::RIGHT_TOP,
-        &m.staff_key_label,
-        egui::FontId::new(10.0, font.clone()),
-        t.paper_muted,
-    );
-
     // 按拍号、同一小节及实际起音分组。复拍子以附点四分音符为一组。
-    let pulse = match m.meter {
-        Some((n, 8)) if n >= 6 && n % 3 == 0 => 1.5,
-        Some((_, d)) => 4. / d as f64,
-        None => 1.,
-    };
     let can_beam =
         |e: &crate::score_view::StaffEvent| !e.is_rest && !e.heads.is_empty() && e.rhythm.flags > 0;
     let mut beam_override = vec![None; events.len()];
@@ -4619,8 +4112,7 @@ fn draw_staff_measure_card(
             && can_beam(start)
             && can_beam(&events[stop])
             && events[stop].bar == start.bar
-            && ((start.onset_beats + 1e-6) / pulse).floor()
-                == ((events[stop].onset_beats + 1e-6) / pulse).floor()
+            && m.groups[first].pulse == m.groups[stop].pulse
             && (events[stop].onset_beats
                 - events[stop - 1].onset_beats
                 - events[stop - 1].dur_beats)
@@ -4653,7 +4145,17 @@ fn draw_staff_measure_card(
         let active = is_ev_hl(i);
         if ev.is_rest {
             let col = if active { t.gold } else { t.paper_ink };
-            draw_staff_rest(p, ex, mid_y, top_line, line_sp, ev.rhythm, col);
+            let (glyph, y) = if ev.rhythm.base >= 4. {
+                ('\u{e4e3}', mid_y - line_sp)
+            } else if ev.rhythm.base >= 2. {
+                ('\u{e4e4}', mid_y)
+            } else {
+                (
+                    char::from_u32(0xe4e5 + ev.rhythm.flags as u32).unwrap(),
+                    mid_y,
+                )
+            };
+            music_symbol(p, glyph, ex, y, line_sp, col);
             for dot in 0..ev.rhythm.dots {
                 p.circle_filled(
                     egui::pos2(ex + 10.0 + dot as f32 * 4., mid_y - 4.0),
@@ -4763,11 +4265,12 @@ fn draw_staff_measure_card(
                 }
                 prev_acc_step = Some(h.step);
                 let hy = staff_step_y(bottom_line, line_sp, h.step);
-                draw_staff_accidental(
+                music_symbol(
                     p,
-                    h.accidental,
+                    accidental_symbol(h.accidental),
                     ex + offsets.iter().copied().fold(0., f32::min) - 11.5 + acc_shift,
                     hy,
+                    line_sp,
                     col,
                 );
             }
@@ -4799,30 +4302,28 @@ fn draw_staff_measure_card(
                     col,
                 );
             }
-            draw_notehead(
-                p,
-                egui::pos2(ex + offsets[j], hy),
-                hollow,
-                base_card_bg,
-                col,
-            );
+            let glyph = if whole {
+                '\u{e0a2}'
+            } else if hollow {
+                '\u{e0a3}'
+            } else {
+                '\u{e0a4}'
+            };
+            music_symbol(p, glyph, ex + offsets[j], hy, line_sp, col);
         }
 
         // Flags for eighth / shorter notes.
         if let Some((sx, ey)) = stem_end {
             if ev.rhythm.flags > 0 {
-                let dir = if stem_up { 1.0 } else { -1.0 };
-                let flag = |y_off: f32| -> Vec<egui::Pos2> {
-                    vec![
-                        egui::pos2(sx, ey + y_off),
-                        egui::pos2(sx + 4.5, ey + y_off + dir * 4.5),
-                        egui::pos2(sx + 6.5, ey + y_off + dir * 9.0),
-                        egui::pos2(sx + 5.0, ey + y_off + dir * 13.0),
-                    ]
-                };
-                for k in 0..ev.rhythm.flags {
-                    staff_polyline(p, flag(dir * k as f32 * 4.5), 1.7, col);
-                }
+                let code = 0xe240 + 2 * (ev.rhythm.flags as u32 - 1) + u32::from(!stem_up);
+                music_symbol(
+                    p,
+                    char::from_u32(code).unwrap(),
+                    sx + line_sp * 0.48,
+                    ey,
+                    line_sp,
+                    col,
+                );
             }
         }
         for dot in 0..ev.rhythm.dots {
@@ -4896,763 +4397,279 @@ fn draw_staff_measure_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_keymap_measure_card(
-    p: &egui::Painter,
-    targets: &mut ScoreTargets,
-    cues: &practice::KeyCues,
-    cr: egui::Rect,
-    strips: &[follow_grid::KeyStrip],
-    m: &crate::score_view::PreviewMeasure,
-    hl: Option<(usize, usize)>,
-    transport_live: bool,
-    cur_is_rest: bool,
-    base_card_bg: egui::Color32,
-    t: &Palette,
-    mono: egui::FontFamily,
-) {
-    let toks: Vec<&str> = m.text.split_whitespace().collect();
-    if toks.is_empty() {
-        return;
-    }
-    let is_tok_hl = |ti: usize| -> bool {
-        match hl {
-            Some((s, e)) => ti >= s && ti <= e,
-            None => false,
-        }
-    };
-    let unit_lit = |us: usize, ue: usize| -> bool {
-        match hl {
-            Some((s, e)) => ue >= s && us <= e,
-            None => false,
-        }
-    };
-
-    let cap_fs = 13.;
-    let kh = 22.;
-    for strip in strips {
-        let (us, ue) = (strip.start, strip.end);
-        let x = cr.left() + strip.x;
-        let cy = cr.top() + strip.y;
-        let u_w = strip.width;
-        let group = m
-            .groups
-            .iter()
-            .find(|g| g.tok_start <= ue && us <= g.tok_end);
-        if let Some(g) = group {
-            let area = Rect::from_min_max(
-                egui::pos2(x - 3., cy - 14.),
-                egui::pos2(x + u_w + 3., cy + 14.),
-            );
-            targets.0.push((area, g.start_ms as i64));
-        }
-        let next = group.is_some_and(|g| !g.is_rest && Some(g.start_ms as i64) == cues.next_at);
-        let lit_u = unit_lit(us, ue);
-        if lit_u {
-            let halo = egui::Rect::from_min_max(
-                egui::pos2(x - 3.0, cy - kh * 0.5 - 3.0),
-                egui::pos2(x + u_w + 3.0, cy + kh * 0.5 + 3.0),
-            );
-            if cur_is_rest {
-                egui_pill_fill_stroke(
-                    p,
-                    halo,
-                    5.0,
-                    lerp_color(base_card_bg, t.gold, 0.15),
-                    t.gold,
-                    1.2,
-                );
-            } else if transport_live {
-                p.rect_filled(
-                    halo,
-                    egui::Rounding::same(5.0),
-                    lerp_color(base_card_bg, t.accent, if t.is_dark { 0.24 } else { 0.15 }),
-                );
-            } else {
-                egui_pill_fill_stroke(
-                    p,
-                    halo,
-                    5.0,
-                    lerp_color(base_card_bg, t.gold, 0.08),
-                    t.gold,
-                    1.1,
-                );
-            }
-        }
-
-        let mut kx = x;
-        for ti in us..=ue {
-            let tok = toks[ti];
-            let kw = follow_grid::token_width(tok);
-            if matches!(tok, "(" | ")" | "{" | "}") {
-                let col = if lit_u && transport_live && !cur_is_rest {
-                    t.accent_deep
-                } else {
-                    t.paper_muted
-                };
-                p.text(
-                    egui::pos2(kx + kw * 0.5, cy),
-                    egui::Align2::CENTER_CENTER,
-                    tok,
-                    egui::FontId::new(14., mono.clone()),
-                    col,
-                );
-            } else {
-                let cap =
-                    egui::Rect::from_center_size(egui::pos2(kx + kw * 0.5, cy), egui::vec2(kw, kh));
-                let tok_hl = is_tok_hl(ti);
-                let key = tok.chars().next().unwrap_or('·');
-                let tied = m.tied_tokens.binary_search(&ti).is_ok();
-                let held =
-                    cues.split_held && (tied || cues.held.contains(&key.to_ascii_lowercase()));
-                let upcoming = next && !tied && cues.next.contains(&key);
-                let is_rest_tok = tok == "0"
-                    && m.groups
-                        .iter()
-                        .any(|g| g.is_rest && ti >= g.tok_start && ti <= g.tok_end);
-
-                let (fill, border, b_w, txt_col, shadow) = if tok_hl && (cur_is_rest || is_rest_tok)
-                {
-                    // Rest highlight: gold outline + soft gold wash, never rose.
-                    (
-                        lerp_color(base_card_bg, t.gold, if t.is_dark { 0.28 } else { 0.14 }),
-                        t.gold,
-                        1.4_f32,
-                        if t.is_dark {
-                            t.paper_ink
-                        } else {
-                            egui::Color32::from_rgb(0x6E, 0x5A, 0x34)
-                        },
-                        None,
-                    )
-                } else if tok_hl && transport_live && held {
-                    (
-                        lerp_color(Color32::WHITE, t.accent, 0.32),
-                        t.accent,
-                        1.2,
-                        rgb(0x34, 0x21, 0x31),
-                        None,
-                    )
-                } else if tok_hl && transport_live {
-                    (
-                        t.accent,
-                        t.accent_deep,
-                        1.0_f32,
-                        egui::Color32::WHITE,
-                        Some(t.accent_deep),
-                    )
-                } else if tok_hl {
-                    (
-                        egui::Color32::from_rgb(0xEC, 0xE5, 0xD8),
-                        t.gold,
-                        1.4_f32,
-                        egui::Color32::from_rgb(0x2F, 0x29, 0x35),
-                        Some(egui::Color32::from_rgb(0xCF, 0xC4, 0xB0)),
-                    )
-                } else if upcoming {
-                    (
-                        lerp_color(Color32::WHITE, t.gold, 0.28),
-                        t.gold,
-                        1.6,
-                        rgb(0x47, 0x36, 0x22),
-                        None,
-                    )
-                } else if is_rest_tok {
-                    (
-                        egui::Color32::from_rgb(0xF4, 0xEF, 0xE6),
-                        egui::Color32::from_rgb(0xD6, 0xCC, 0xBA),
-                        1.0_f32,
-                        egui::Color32::from_rgb(0x7C, 0x72, 0x80),
-                        None,
-                    )
-                } else {
-                    (
-                        egui::Color32::from_rgb(0xEC, 0xE5, 0xD8),
-                        egui::Color32::from_rgb(0xD6, 0xCC, 0xBA),
-                        1.0_f32,
-                        egui::Color32::from_rgb(0x2F, 0x29, 0x35),
-                        Some(egui::Color32::from_rgb(0xCF, 0xC4, 0xB0)),
-                    )
-                };
-
-                if let Some(sc) = shadow {
-                    p.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(cap.left() + 2.0, cap.bottom() - 1.5),
-                            egui::pos2(cap.right() - 2.0, cap.bottom() + 1.5),
-                        ),
-                        1.0,
-                        sc,
-                    );
-                }
-                p.rect_filled(cap, egui::Rounding::same(5.0), fill);
-                p.rect_stroke(
-                    cap.shrink(0.5),
-                    egui::Rounding::same(4.5),
-                    egui::Stroke::new(b_w, border),
-                );
-                let lg = p.layout_no_wrap(
-                    tok.to_string(),
-                    egui::FontId::new(cap_fs, mono.clone()),
-                    txt_col,
-                );
-                p.galley(
-                    egui::pos2(
-                        cap.center().x - lg.size().x * 0.5,
-                        cap.center().y - lg.size().y * 0.5,
-                    ),
-                    lg,
-                    txt_col,
-                );
-            }
-            kx += kw + crate::score_view::KEY_GAP;
-        }
-    }
-}
-
-fn egui_pill_fill_stroke(
-    p: &egui::Painter,
-    r: egui::Rect,
-    radius: f32,
-    fill: egui::Color32,
-    stroke_col: egui::Color32,
-    sw: f32,
-) {
-    p.rect_filled(r, egui::Rounding::same(radius), fill);
-    p.rect_stroke(
-        r.shrink(sw * 0.5),
-        egui::Rounding::same((radius - sw * 0.5).max(1.0)),
-        egui::Stroke::new(sw, stroke_col),
-    );
-}
-
-// ---------------------------------------------------------------------------
-// ScoreStyle / 简谱 (乐谱样式) single-column full-width phrase rows — design v2
-// Vector duration underlines, extension dashes and octave dots; never `…`.
-// ---------------------------------------------------------------------------
-
-/// Splits a jianpu label like `"#4"` into `(full_w, pre_slot_w, digit_w)` so the
-/// accidental prefix is drawn slightly smaller on the left (`.acc-pre` in design)
-/// and octave dots center on the digit itself.
-fn jp_label_metrics(
-    p: &egui::Painter,
-    tok: &str,
-    fs: f32,
-    prop: &egui::FontFamily,
-) -> (f32, f32, f32) {
-    let has_pre = tok.starts_with('#')
-        || (tok.starts_with('b') && tok.len() >= 2 && tok.as_bytes()[1].is_ascii_digit());
-    if has_pre {
-        let pre_s = &tok[..1];
-        let dig_s = &tok[1..];
-        let pw = p
-            .layout_no_wrap(
-                pre_s.to_string(),
-                egui::FontId::new(fs * 0.72, prop.clone()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x;
-        let dw = p
-            .layout_no_wrap(
-                dig_s.to_string(),
-                egui::FontId::new(fs, prop.clone()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x;
-        (pw + 1.0 + dw, pw + 1.0, dw)
-    } else {
-        let dw = p
-            .layout_no_wrap(
-                tok.to_string(),
-                egui::FontId::new(fs, prop.clone()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x;
-        (dw, 0.0, dw)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
+/// 一个音组占用一个节奏位置，数字、延长线和小节线各自预留空间。
 fn draw_jianpu_measure_card(
     p: &egui::Painter,
     targets: &mut ScoreTargets,
-    cr: egui::Rect,
+    cr: Rect,
     m: &crate::score_view::PreviewMeasure,
     hl: Option<(usize, usize)>,
-    transport_live: bool,
-    cur_is_rest: bool,
-    base_card_bg: egui::Color32,
     t: &Palette,
-    prop: egui::FontFamily,
-    mono: egui::FontFamily,
     stacked: bool,
 ) {
-    let toks: Vec<&str> = m.text.split_whitespace().collect();
-    if toks.is_empty() {
-        return;
-    }
-    let units: Vec<(usize, usize)> = m
-        .wrap_units
-        .iter()
-        .copied()
-        .filter(|&(us, ue)| us <= ue && ue < toks.len())
-        .collect();
-    if units.is_empty() {
-        return;
-    }
-
-    let jp_under = |ti: usize| -> usize { m.jp_under.get(ti).copied().unwrap_or(0) as usize };
-    let mut chord_under = vec![0; toks.len()];
-    let mut stack = vec![None; toks.len()];
-    let mut chord = None;
-    for (i, &tok) in toks.iter().enumerate() {
-        if tok == "(" {
-            chord = Some(i);
-        } else if tok == ")" {
-            if let Some(a) = chord.take() {
-                for k in a + 1..i {
-                    chord_under[k] = jp_under(a);
-                }
-                if stacked && i > a + 1 && i - a - 1 <= 6 {
-                    for k in a..=i {
-                        stack[k] = Some((a, i));
-                    }
-                }
-            }
-        }
-    }
-    let jp_up = |ti: usize| -> usize { m.jp_up_dots.get(ti).copied().unwrap_or(0) as usize };
-    let jp_dn = |ti: usize| -> usize { m.jp_dn_dots.get(ti).copied().unwrap_or(0) as usize };
-
-    if let Some((n, d)) = m.meter {
-        p.text(
-            egui::pos2(cr.left() + 7., cr.top() + 23.),
-            egui::Align2::LEFT_TOP,
-            format!("{n}/{d}"),
-            egui::FontId::new(10., mono.clone()),
-            t.paper_muted,
-        );
-    }
-    let tok_width = |ti: usize, fs: f32| -> f32 {
-        if let Some((a, b)) = stack[ti] {
-            if ti != a {
-                return 0.;
-            }
-            return (a + 1..b)
-                .map(|i| jp_label_metrics(p, toks[i], fs, &prop).0)
-                .fold(0., f32::max)
-                + 6.;
-        }
-        let t = toks[ti];
-        if t == "-" {
-            10.5 * (fs / 19.0)
-        } else if t == "|" {
-            p.layout_no_wrap(
-                "|".to_string(),
-                egui::FontId::new(fs * 0.86, mono.clone()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x + 2.0
-        } else if t == "(" || t == ")" {
-            p.layout_no_wrap(
-                t.to_string(),
-                egui::FontId::new(fs * 0.88, prop.clone()),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x + 2.0
-        } else {
-            jp_label_metrics(p, t, fs, &prop).0
-        }
+    let tokens: Vec<_> = m.text.split_whitespace().collect();
+    let family = FontFamily::Name("Jianpu".into());
+    let ink = t.paper_ink;
+    let mut left = cr.left() + 24.;
+    let extra = if stacked {
+        m.stacked_rows.saturating_sub(1) as f32 * 32.
+    } else {
+        0.
     };
-    let inner_gap = |prev: &str, cur: &str, scale: f32| -> f32 {
-        if cur == "|" {
-            9.0 * scale
-        } else if prev == "|" {
-            7.0 * scale
-        } else if prev == "(" || cur == ")" {
-            2.5 * scale
-        } else if cur == "(" || prev == ")" {
-            3.5 * scale
-        } else if cur == "-" || prev == "-" {
-            4.0 * scale
-        } else if prev == "{" || cur == "}" {
-            2.5 * scale
-        } else if cur == "{" || prev == "}" {
-            3.5 * scale
-        } else {
-            5.5 * scale
-        }
-    };
-    let unit_width = |us: usize, ue: usize, fs: f32, scale: f32| -> f32 {
-        let mut w = 0.0_f32;
-        for ti in us..=ue {
-            w += tok_width(ti, fs);
-            if ti > us && stack[ti].is_none() {
-                w += inner_gap(toks[ti - 1], toks[ti], scale);
-            }
-        }
-        w
-    };
-
-    let start_x = cr.left() + 39.0;
-    let max_w = (cr.right() - 12.0 - start_x).max(60.0);
-
-    // 小节分段后测量实际字宽，按可用空间收紧间距，保证上下八度点和减时线留在卡内。
-    let mut fs = 19.0_f32;
-    let mut uw = Vec::new();
-    let gaps = units.len().saturating_sub(1).max(1) as f32;
-    loop {
-        uw.clear();
-        uw.extend(units.iter().map(|&(a, b)| unit_width(a, b, fs, fs / 19.)));
-        if uw.iter().sum::<f32>() + gaps * 8. <= max_w || fs <= 9. {
-            break;
-        }
-        fs -= 1.;
-    }
-    let scale = fs / 19.;
-    let ugap = ((max_w - uw.iter().sum::<f32>()) / gaps).clamp(0., 22.);
-    let rows = pack_unit_indices(&uw, max_w, ugap);
-    let pitch = cr.height() / rows.len().max(1) as f32;
-    let y0 = cr.top() + pitch * 0.5 - fs * 0.72;
-
-    let sample_lg = p.layout_no_wrap(
-        "8".to_string(),
-        egui::FontId::new(fs, prop.clone()),
-        egui::Color32::WHITE,
-    );
-    let gh = sample_lg.size().y;
-
-    for (ri, row_units) in rows.iter().enumerate() {
-        let y_digit = y0 + ri as f32 * pitch;
-        let digit_bottom = y_digit + gh - 2.0;
-        let ul0 = digit_bottom + 0.8;
-
-        let mut tok_x = vec![0.0_f32; toks.len()];
-        let mut tok_w = vec![0.0_f32; toks.len()];
-        let mut in_row = vec![false; toks.len()];
-        let mut row_min_ti = toks.len();
-        let mut row_max_ti = 0usize;
-        let mut x = start_x;
-        for &u_idx in row_units {
-            let (us, ue) = units[u_idx];
-            for ti in us..=ue {
-                if let Some((a, b)) = stack[ti] {
-                    if ti != a {
-                        tok_x[ti] = if ti == b {
-                            tok_x[a] + tok_w[a]
-                        } else {
-                            tok_x[a] + (tok_w[a] - jp_label_metrics(p, toks[ti], fs, &prop).0) * 0.5
-                        };
-                        tok_w[ti] = if ti == b {
-                            0.
-                        } else {
-                            jp_label_metrics(p, toks[ti], fs, &prop).0
-                        };
-                        in_row[ti] = true;
-                        row_max_ti = ti;
-                        continue;
-                    }
-                }
-                if ti > us {
-                    x += inner_gap(toks[ti - 1], toks[ti], scale);
-                }
-                tok_x[ti] = x;
-                tok_w[ti] = tok_width(ti, fs);
-                in_row[ti] = true;
-                row_min_ti = row_min_ti.min(ti);
-                row_max_ti = row_max_ti.max(ti);
-                x += tok_w[ti];
-            }
-            x += ugap;
-        }
-        if row_min_ti > row_max_ti {
-            continue;
-        }
-
-        for g in &m.groups {
-            let a = g.tok_start.max(row_min_ti);
-            let b = g.tok_end.min(row_max_ti);
-            if a > b {
-                continue;
-            }
-            let left = (a..=b).map(|i| tok_x[i]).fold(f32::INFINITY, f32::min);
-            let right = (a..=b)
-                .map(|i| tok_x[i] + tok_w[i])
-                .fold(f32::NEG_INFINITY, f32::max);
-            let row_top = cr.top() + ri as f32 * pitch;
-            let area = Rect::from_min_max(
-                egui::pos2(left - 4., row_top),
-                egui::pos2(right + 4., row_top + pitch),
+    let y = cr.center().y + extra * 0.5 - 3.;
+    if m.show_meter {
+        if let Some((n, d)) = m.meter {
+            let x = left + 8.;
+            meter_digits(p, n, x, y - 8., 6.5, ink);
+            meter_digits(p, d, x, y + 8., 6.5, ink);
+            p.line_segment(
+                [egui::pos2(x - 10., y), egui::pos2(x + 10., y)],
+                Stroke::new(1_f32, ink),
             );
-            targets.0.push((area, g.start_ms as i64));
+            left += 28.;
         }
-        let offset = |ti: usize| -> f32 {
-            if let Some((a, b)) = stack[ti] {
-                if ti == a {
-                    return (b - a - 2) as f32 * 15.;
-                }
-                if ti == b {
-                    return 0.;
-                }
-                return (a as f32 + b as f32 - 2. * ti as f32) * 15.;
-            }
-            0.
+    }
+    let room = (cr.right() - left - 14.).max(1.);
+    struct Column {
+        first: usize,
+        count: usize,
+        vertical: bool,
+        dashes: usize,
+        dots: usize,
+        bar: bool,
+        width: f32,
+        weight: f32,
+        x: f32,
+        right: f32,
+    }
+    let mut cols = Vec::with_capacity(m.groups.len());
+    for (i, g) in m.groups.iter().enumerate() {
+        let a = g.tok_start;
+        let slice = &tokens[a..=g.tok_end];
+        let chord = tokens[a] == "(";
+        let first = a + usize::from(chord);
+        let count = if chord {
+            slice.iter().position(|&s| s == ")").unwrap() - 1
+        } else {
+            1
         };
-        let bottom_of_token = |ti: usize| -> f32 {
-            let mut b = digit_bottom + 2.0;
-            let u = jp_under(ti).max(chord_under[ti]);
-            let ul_last = if u > 0 {
-                ul0 + (u - 1) as f32 * 3.2
+        let vertical = stacked && chord && count <= 6;
+        let dashes = slice.iter().filter(|&&s| s == "-").count();
+        let dots = slice.iter().map(|s| s.matches('.').count()).sum();
+        let bar = m
+            .groups
+            .get(i + 1)
+            .map_or(m.ends_bar, |next| next.pulse.0 != g.pulse.0);
+        let mut width = 0_f32;
+        for tok in &tokens[first..first + count] {
+            let w = if tok.starts_with(['b', '#']) {
+                24.
             } else {
-                digit_bottom
+                16.
             };
-            if u > 0 {
-                b = b.max(ul_last + 2.0);
-            }
-            let dn = jp_dn(ti);
-            if dn > 0 && toks[ti] != "|" && toks[ti] != "(" && toks[ti] != ")" {
-                let dot0 = if u > 0 {
-                    ul_last + 4.8
-                } else {
-                    digit_bottom + 4.2
-                };
-                b = b.max(dot0 + (dn - 1) as f32 * 4.4 + 1.8);
-            }
-            b + offset(ti)
-        };
-
-        let is_in_hl = |ti: usize| -> bool {
-            match hl {
-                Some((s, e)) => ti >= s && ti <= e,
-                None => false,
-            }
-        };
-
-        // Subtle non-highlight chord backdrop behind `(...)` token groups.
-        let mut ci = row_min_ti;
-        while ci <= row_max_ti {
-            if in_row[ci] && toks[ci] == "(" && stack[ci].is_none() {
-                let mut cj = ci + 1;
-                while cj <= row_max_ti {
-                    if in_row[cj] && toks[cj] == ")" {
-                        break;
-                    }
-                    cj += 1;
-                }
-                if cj <= row_max_ti && in_row[cj] {
-                    let cr_bg = egui::Rect::from_min_max(
-                        egui::pos2(tok_x[ci] - 3.0, y_digit - 2.5),
-                        egui::pos2(tok_x[cj] + tok_w[cj] + 3.0, digit_bottom + 3.0),
-                    );
-                    p.rect_filled(
-                        cr_bg,
-                        egui::Rounding::same(5.0),
-                        lerp_color(base_card_bg, t.paper_ink, 0.055),
-                    );
-                    ci = cj;
-                }
-            }
-            ci += 1;
+            width = if vertical { width.max(w) } else { width + w };
         }
-
-        // Highlight pills: one continuous capsule per active group within this row.
-        let on_rose = transport_live && !cur_is_rest;
-        let mut ti = row_min_ti;
-        while ti <= row_max_ti {
-            if !in_row[ti] || !is_in_hl(ti) {
-                ti += 1;
-                continue;
-            }
-            let rs = ti;
-            while ti + 1 <= row_max_ti && in_row[ti + 1] && is_in_hl(ti + 1) {
-                ti += 1;
-            }
-            let re = ti;
-            ti += 1;
-
-            let max_up = (rs..=re).map(|k| jp_up(k)).max().unwrap_or(0);
-            let pill_top = y_digit + (rs..=re).map(offset).fold(0., f32::min)
-                - 3.5
-                - if max_up > 0 {
-                    (max_up - 1) as f32 * 4.4 + 2.8
-                } else {
-                    0.0
-                };
-            let mut pill_bot = digit_bottom + 2.5;
-            for k in rs..=re {
-                pill_bot = pill_bot.max(bottom_of_token(k));
-            }
-            pill_bot += 1.5;
-            let pill = egui::Rect::from_min_max(
-                egui::pos2(tok_x[rs] - 4.5, pill_top),
-                egui::pos2(tok_x[re] + tok_w[re] + 4.5, pill_bot),
-            );
-            if on_rose {
-                p.rect_filled(pill, egui::Rounding::same(5.0), t.accent);
-            } else {
-                // Rest position or idle cursor: gold frame only, no rose fill.
-                egui_pill_fill_stroke(
-                    p,
-                    pill,
-                    5.0,
-                    lerp_color(base_card_bg, t.gold, if t.is_dark { 0.24 } else { 0.15 }),
-                    t.gold,
-                    1.3,
-                );
-            }
-        }
-
-        // Glyphs, extension dashes, underlines and octave dots on top.
-        for ti in row_min_ti..=row_max_ti {
-            if !in_row[ti] {
-                continue;
-            }
-            let y_digit = y_digit + offset(ti);
-            let digit_bottom = digit_bottom + offset(ti);
-            let ul0 = ul0 + offset(ti);
-            let tok = toks[ti];
-            let hl_ti = is_in_hl(ti);
-            let lit_white = hl_ti && on_rose;
-            let col = if lit_white {
-                egui::Color32::WHITE
-            } else {
-                t.paper_ink
-            };
-            let tx = tok_x[ti];
-            let tw = tok_w[ti];
-
-            if tok == "|" {
-                p.text(
-                    egui::pos2(tx, y_digit + gh * 0.44),
-                    egui::Align2::LEFT_CENTER,
-                    "|",
-                    egui::FontId::new(fs * 0.86, mono.clone()),
-                    t.paper_muted,
-                );
-            } else if tok == "-" {
-                let dy = y_digit + gh * 0.42;
+        width += if chord && !vertical { 14. } else { 0. };
+        width += 18. * dashes as f32 + 5. * dots as f32 + if bar { 14. } else { 0. };
+        let weight = (g.beats as f32).clamp(0.125, 4.).sqrt();
+        cols.push(Column {
+            first,
+            count,
+            vertical,
+            dashes,
+            dots,
+            bar,
+            width,
+            weight,
+            x: 0.,
+            right: 0.,
+        });
+    }
+    let min_width = cols.iter().map(|c| c.width).sum::<f32>().max(1.);
+    let scale = (room / min_width).min(1.);
+    let spring = ((room - min_width) / cols.iter().map(|c| c.weight).sum::<f32>().max(1.))
+        .clamp(0., if cols.len() < 5 { 80. } else { 220. });
+    let mut x = left;
+    for (g, c) in m.groups.iter().zip(&mut cols) {
+        let end = x + c.width * scale + spring * c.weight;
+        c.x = x + spring * c.weight * 0.35;
+        c.right = c.x
+            + (c.width - 18. * c.dashes as f32 - 5. * c.dots as f32 - if c.bar { 14. } else { 0. })
+                * scale;
+        targets.0.push((
+            Rect::from_min_max(egui::pos2(x, cr.top()), egui::pos2(end, cr.bottom())),
+            g.start_ms as i64,
+        ));
+        if c.bar {
+            let bx = end - 4.;
+            let line = |x, sw| {
                 p.line_segment(
-                    [egui::pos2(tx + 0.5, dy), egui::pos2(tx + tw - 2.0, dy)],
-                    egui::Stroke::new(1.7_f32, col),
-                );
-            } else if tok == "(" || tok == ")" {
-                if stack[ti].is_none() {
-                    let pcol = if lit_white {
-                        egui::Color32::WHITE
-                    } else if t.is_dark {
-                        lerp_color(t.paper_ink, t.paper_muted, 0.35)
-                    } else {
-                        egui::Color32::from_rgb(0x6E, 0x63, 0x75)
-                    };
-                    p.text(
-                        egui::pos2(tx, y_digit + gh * 0.45),
-                        egui::Align2::LEFT_CENTER,
-                        tok,
-                        egui::FontId::new(fs * 0.88, prop.clone()),
-                        pcol,
-                    );
-                }
+                    [egui::pos2(x, y - 13. - extra), egui::pos2(x, y + 14.)],
+                    Stroke::new(sw, ink),
+                )
+            };
+            if m.final_line && g.tok_end == m.groups.last().unwrap().tok_end {
+                line(bx - 4., 1_f32);
+                line(bx, 2.7_f32);
             } else {
-                let (fw, pre_w, _dw) = jp_label_metrics(p, tok, fs, &prop);
-                let _ = fw;
-                if pre_w > 0.0 {
-                    p.text(
-                        egui::pos2(tx, y_digit + fs * 0.24),
-                        egui::Align2::LEFT_TOP,
-                        &tok[..1],
-                        egui::FontId::new(fs * 0.72, prop.clone()),
-                        col,
-                    );
-                }
-                let dig_s = if pre_w > 0.0 { &tok[1..] } else { tok };
-                let lg =
-                    p.layout_no_wrap(dig_s.to_string(), egui::FontId::new(fs, prop.clone()), col);
-                p.galley(egui::pos2(tx + pre_w, y_digit), lg, col);
+                line(bx, 1.1_f32);
             }
-
-            if m.tied_tokens.binary_search(&ti).is_ok() {
-                let y = y_digit - 4. - jp_up(ti) as f32 * 4.4;
-                staff_polyline(
-                    p,
-                    vec![
-                        egui::pos2(tx - 4., y + 2.),
-                        egui::pos2(tx + tw * 0.3, y - 1.),
-                        egui::pos2(tx + tw * 0.8, y + 2.),
-                    ],
-                    1.35,
+        }
+        x = end;
+    }
+    let fs = 23. * scale;
+    let flags = |i: usize| m.jp_under[m.groups[i].tok_start];
+    for (i, (g, c)) in m.groups.iter().zip(&cols).enumerate() {
+        let col = if hl == Some((g.tok_start, g.tok_end)) {
+            if g.is_rest {
+                t.gold
+            } else {
+                t.accent
+            }
+        } else {
+            ink
+        };
+        let horizontal = !c.vertical && tokens[g.tok_start] == "(";
+        if horizontal {
+            for (x, ch) in [(c.x + 3. * scale, "("), (c.right - 3. * scale, ")")] {
+                p.text(
+                    egui::pos2(x, y),
+                    Align2::CENTER_CENTER,
+                    ch,
+                    FontId::new(fs * 0.88, family.clone()),
                     col,
                 );
             }
-            // Duration underlines (chord underline spans the whole chord).
-            let u = jp_under(ti);
-            if u > 0 && tok != "-" && tok != "|" {
-                let (ux0, ux1) = if tok == "(" {
-                    let mut cj = ti + 1;
-                    while cj <= row_max_ti && !(in_row[cj] && toks[cj] == ")") {
-                        cj += 1;
-                    }
-                    if cj <= row_max_ti && in_row[cj] {
-                        (tx + 1.0, tok_x[cj] + tok_w[cj] - 1.0)
-                    } else {
-                        (tx, tx + tw.max(8.0))
-                    }
-                } else {
-                    (tx, tx + tw.max(8.0))
-                };
-                for k in 0..u {
-                    let uy = ul0 + k as f32 * 3.2;
-                    p.line_segment(
-                        [egui::pos2(ux0, uy), egui::pos2(ux1, uy)],
-                        egui::Stroke::new(1.6_f32, col),
-                    );
-                }
+        }
+        let mut tx = c.x + if horizontal { 7. * scale } else { 0. };
+        for j in 0..c.count {
+            let k = c.first + j;
+            let token = tokens[k].trim_end_matches('.');
+            let acc = match token.as_bytes()[0] {
+                b'#' => 1,
+                b'b' => -1,
+                _ => 0,
+            };
+            let dy = if c.vertical { j as f32 * 32. } else { 0. };
+            let center = if c.vertical {
+                c.right - 8. * scale
+            } else {
+                tx + (if acc != 0 { 16. } else { 8. }) * scale
+            };
+            if acc != 0 {
+                music_symbol(
+                    p,
+                    accidental_symbol(acc),
+                    center - 10. * scale,
+                    y - dy - 5. * scale,
+                    5.4 * scale,
+                    col,
+                );
             }
-
-            // Octave dots above and below the digit (below all underlines).
-            if tok != "|" && tok != "(" && tok != ")" && tok != "-" {
-                let cx = if tok.starts_with('#')
-                    || (tok.starts_with('b')
-                        && tok.len() >= 2
-                        && tok.as_bytes()[1].is_ascii_digit())
+            let digit = &token[usize::from(acc != 0)..];
+            let galley = p.layout_no_wrap(digit.into(), FontId::new(fs, family.clone()), col);
+            let anchor = egui::pos2(center, y - dy);
+            p.galley(anchor - galley.mesh_bounds.center().to_vec2(), galley, col);
+            for dot in 0..m.jp_up_dots[k] {
+                p.circle_filled(
+                    anchor - egui::vec2(0., (11. + dot as f32 * 4.) * scale),
+                    1.55 * scale,
+                    col,
+                );
+            }
+            let under = if !c.vertical || j == 0 { flags(i) } else { 0 };
+            for dot in 0..m.jp_dn_dots[k] {
+                p.circle_filled(
+                    anchor + egui::vec2(0., (12. + under as f32 * 3.3 + dot as f32 * 4.) * scale),
+                    1.55 * scale,
+                    col,
+                );
+            }
+            if m.tied_tokens.binary_search(&k).is_ok() {
+                let top = y - dy - (13. + m.jp_up_dots[k] as f32 * 4.) * scale;
+                let from = if i > 0
+                    && !horizontal
+                    && j < cols[i - 1].count
+                    && tokens[cols[i - 1].first + j].trim_end_matches('.') == token
+                    && m.jp_up_dots[cols[i - 1].first + j] == m.jp_up_dots[k]
+                    && m.jp_dn_dots[cols[i - 1].first + j] == m.jp_dn_dots[k]
                 {
-                    let (_, pre_w, dw) = jp_label_metrics(p, tok, fs, &prop);
-                    tx + pre_w + dw * 0.5
+                    cols[i - 1].right - 6. * scale
                 } else {
-                    tx + tw * 0.5
+                    center - 12. * scale
                 };
-                let up_n = jp_up(ti);
-                for k in 0..up_n {
-                    let cy = y_digit - 2.8 - k as f32 * 4.4;
-                    p.circle_filled(egui::pos2(cx, cy), 1.7, col);
-                }
-                let dn_n = jp_dn(ti);
-                if dn_n > 0 {
-                    let u = if stack[ti].is_some_and(|(a, _)| ti != a + 1) {
-                        u
-                    } else {
-                        u.max(chord_under[ti])
-                    };
-                    let ul_last = if u > 0 {
-                        ul0 + (u - 1) as f32 * 3.2
-                    } else {
-                        digit_bottom
-                    };
-                    let dot0 = if u > 0 {
-                        ul_last + 4.8
-                    } else {
-                        digit_bottom + 4.2
-                    };
-                    for k in 0..dn_n {
-                        let cy = dot0 + k as f32 * 4.4;
-                        p.circle_filled(egui::pos2(cx, cy), 1.7, col);
-                    }
-                }
+                staff_polyline(
+                    p,
+                    staff_catmull_rom(
+                        &[
+                            (from, top),
+                            ((from + center) * 0.5, top - 4. * scale),
+                            (center, top),
+                        ],
+                        egui::pos2(0., 0.),
+                        6,
+                    ),
+                    1.15,
+                    col,
+                );
             }
+            tx = center + 8. * scale;
+        }
+        for dot in 0..c.dots {
+            p.circle_filled(
+                egui::pos2(c.right + (2. + 5. * dot as f32) * scale, y),
+                1.7 * scale,
+                col,
+            );
+        }
+        for dash in 0..c.dashes {
+            let x = c.right + (c.dots as f32 * 5. + dash as f32 * 18. + 9.) * scale;
+            p.line_segment(
+                [egui::pos2(x - 6. * scale, y), egui::pos2(x + 6. * scale, y)],
+                Stroke::new(1.5_f32, col),
+            );
+        }
+        for level in 0..flags(i) {
+            let linked = |k: usize| g.pulse == m.groups[k].pulse && flags(k) > level;
+            let x0 = if i > 0 && linked(i - 1) {
+                (cols[i - 1].right + c.x) * 0.5
+            } else {
+                c.x + scale
+            };
+            let x1 = if i + 1 < cols.len() && linked(i + 1) {
+                (c.right + cols[i + 1].x) * 0.5
+            } else {
+                c.right - scale
+            };
+            let uy = y + (11. + 3.3 * level as f32) * scale;
+            p.line_segment(
+                [egui::pos2(x0, uy), egui::pos2(x1, uy)],
+                Stroke::new(1.3_f32, col),
+            );
+        }
+        if let Some((0, n)) = g.tuplet {
+            let right = cols[(i + n - 1).min(cols.len() - 1)].right;
+            let mid = (c.x + right) * 0.5;
+            let top = cr.top() + 9.;
+            for (x, to) in [(c.x, mid - 6.), (right, mid + 6.)] {
+                staff_polyline(
+                    p,
+                    vec![
+                        egui::pos2(x, top + 4.),
+                        egui::pos2(x, top),
+                        egui::pos2(to, top),
+                    ],
+                    1.,
+                    ink,
+                );
+            }
+            p.text(
+                egui::pos2(mid, top),
+                Align2::CENTER_CENTER,
+                n.to_string(),
+                FontId::new(13., family.clone()),
+                ink,
+            );
         }
     }
 }

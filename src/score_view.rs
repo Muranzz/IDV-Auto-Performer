@@ -1,23 +1,12 @@
-//! 三种排版共用播放解析器产生的事件。排版只决定视觉分组和位置。
-use crate::sheet::{idv_key, EventKind, Score, ScoreEvent, ScoreNote};
+//! 两种谱面共用播放解析器产生的事件。排版只决定视觉分组和位置。
 #[cfg(test)]
-use crate::sheet::{parse_note_token, BASE_OFFSET};
+use crate::sheet::idv_key;
+use crate::sheet::{EventKind, Score, ScoreEvent};
 
-pub const FOLLOW_MODE_LABELS: [&str; 3] = ["五线谱", "按键映射", "乐谱样式"];
+pub const FOLLOW_MODE_LABELS: [&str; 2] = ["五线谱", "简谱"];
 
-/// Fixed staff system length in quarter-note beats (confirmed: 8 beats/line, fixed).
+/// 五线谱每行最多八个四分音符，密集小节可以按宽度提前换行。
 pub const STAFF_SYSTEM_BEATS: f64 = 8.0;
-/// KeyMap fingering phrase target length in beats (half a 4/4 bar).
-pub const KEY_PHRASE_BEATS: f64 = 2.0;
-/// KeyMap maximum atomic key items per short phrase card.
-pub const KEY_PHRASE_MAX_ITEMS: usize = 6;
-// 按键均为单字符。预测短句宽度和实际绘制共用键帽与分隔符尺寸。
-pub(crate) const KEY_CAP: f32 = 26.;
-pub(crate) const KEY_MARK: f32 = 11.;
-pub(crate) const KEY_GAP: f32 = 3.;
-pub(crate) const KEY_UNIT_GAP: f32 = 7.;
-pub(crate) const KEY_PADDING: f32 = 12.;
-
 /// ScoreStyle (jianpu) complete bars grouped into one phrase row card.
 pub const JIANPU_BARS_PER_CARD: usize = 4;
 /// Target beats for a jianpu segment when a source line has no `|` bar lines.
@@ -26,7 +15,6 @@ const JIANPU_NO_BAR_TARGET_BEATS: f64 = 16.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowTextMode {
     Staff,
-    KeyMap,
     ScoreStyle,
 }
 
@@ -39,7 +27,6 @@ impl Default for FollowTextMode {
 impl FollowTextMode {
     pub fn from_ini(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "key" | "keymap" | "1" => Self::KeyMap,
             "score" | "jianpu" | "2" => Self::ScoreStyle,
             // Legacy "raw" / unknown values migrate to the new default Staff mode.
             _ => Self::Staff,
@@ -49,7 +36,6 @@ impl FollowTextMode {
     pub fn ini_str(self) -> &'static str {
         match self {
             Self::Staff => "staff",
-            Self::KeyMap => "key",
             Self::ScoreStyle => "score",
         }
     }
@@ -57,15 +43,13 @@ impl FollowTextMode {
     pub fn index(self) -> usize {
         match self {
             Self::Staff => 0,
-            Self::KeyMap => 1,
-            Self::ScoreStyle => 2,
+            Self::ScoreStyle => 1,
         }
     }
 
     pub fn from_index(i: usize) -> Self {
         match i {
-            1 => Self::KeyMap,
-            2 => Self::ScoreStyle,
+            1 => Self::ScoreStyle,
             _ => Self::Staff,
         }
     }
@@ -77,7 +61,6 @@ impl FollowTextMode {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Staff => "按调号自动转为五线谱（谱号 / 调号 / 音高）",
-            Self::KeyMap => "映射 36 键按键（0 休止 · 超音域）",
             Self::ScoreStyle => "规整数字简谱（八度 / 升降 / 时值）",
         }
     }
@@ -115,7 +98,11 @@ pub struct StaffEvent {
 
 #[derive(Debug, Clone)]
 pub struct HighlightGroup {
-    /// Inclusive display-token span covered by one highlight pill.
+    /// 简谱按同一小节内的节拍连写减时线。
+    pub pulse: (usize, i64),
+    pub tuplet: Option<(usize, usize)>,
+    pub beats: f64,
+    /// 该音组高亮时覆盖的首尾标记。
     pub tok_start: usize,
     pub tok_end: usize,
     pub start_ms: f64,
@@ -125,6 +112,9 @@ pub struct HighlightGroup {
 
 #[derive(Debug, Clone, Default)]
 pub struct PreviewMeasure {
+    pub final_line: bool,
+    pub ends_bar: bool,
+    pub show_meter: bool,
     pub meter: Option<(u8, u8)>,
     pub bar_number: usize,
     pub text: String,
@@ -141,11 +131,6 @@ pub struct PreviewMeasure {
     /// space as `StaffEvent::x_frac`); non-empty when several bars share one
     /// staff system.
     pub staff_bar_fracs: Vec<f32>,
-    /// Inclusive global token-index ranges of atomic display units used for
-    /// line wrapping in text modes. Chords (`(...)` plus dash) and multiplet
-    /// braces stay inside a single unit and never break across lines; trailing
-    /// jianpu `|` bar separators attach to their bar's last unit.
-    pub wrap_units: Vec<(usize, usize)>,
     /// Jianpu duration underline count per token index, aligned with
     /// `text.split_whitespace()`. For chords the underline count is stored on
     /// the opening `(` token (drawn under the whole chord).
@@ -169,7 +154,6 @@ struct Cursor {
 #[derive(Debug, Default, Clone)]
 pub struct ScorePreview {
     pub measures: Vec<PreviewMeasure>,
-    pub stack_size: usize,
     index: Vec<Cursor>,
 }
 
@@ -217,17 +201,6 @@ impl ScorePreview {
                 false,
             )
         })
-    }
-}
-
-impl ScoreEvent {
-    fn key_label(n: &ScoreNote) -> String {
-        if n.nt.digit == 0 {
-            return "0".into();
-        }
-        idv_key(n.tune)
-            .map(|c| c.to_ascii_uppercase().to_string())
-            .unwrap_or_else(|| "·".into())
     }
 }
 
@@ -375,7 +348,6 @@ impl Tokens {
         self.down.push((-octave).clamp(0, 3) as u8);
     }
     fn append(&mut self, e: &ScoreEvent, mode: FollowTextMode) -> (usize, usize) {
-        let keys = mode == FollowTextMode::KeyMap;
         if matches!(e.tuplet, Some((0, _))) && mode != FollowTextMode::Staff {
             self.add("{", 0, 0);
         }
@@ -383,7 +355,7 @@ impl Tokens {
         let chord = e.kind == EventKind::Chord;
         let mut rhythm = Rhythm::of(e.beat_dur, e.tuplet);
         let mut dashes = 0;
-        if !keys && e.beat_dur >= 2. {
+        if e.beat_dur >= 2. {
             dashes = (e.beat_dur.floor() as usize).saturating_sub(1).min(64);
             rhythm = Rhythm::of(e.beat_dur - dashes as f64, None);
         }
@@ -392,35 +364,23 @@ impl Tokens {
         }
         let dots = ".".repeat(rhythm.dots as usize);
         for n in &e.notes {
-            if keys {
-                self.add(
-                    if e.silent {
-                        "0".into()
-                    } else {
-                        ScoreEvent::key_label(n)
-                    },
-                    0,
-                    0,
-                );
-            } else {
-                let mute = e.silent || n.nt.digit == 0;
-                let digit = if mute { 0 } else { n.nt.digit };
-                let sign = match n.nt.semitone {
-                    Some(1) => "#",
-                    Some(-1) => "b",
-                    _ => "",
-                };
-                let label = format!("{sign}{digit}{}", if chord { "" } else { &dots });
-                self.add(
-                    label,
-                    if chord { 0 } else { rhythm.flags },
-                    if mute { 0 } else { n.nt.offs },
-                );
-            }
+            let mute = e.silent || n.nt.digit == 0;
+            let digit = if mute { 0 } else { n.nt.digit };
+            let sign = match n.nt.semitone {
+                Some(1) => "#",
+                Some(-1) => "b",
+                _ => "",
+            };
+            let label = format!("{sign}{digit}{}", if chord { "" } else { &dots });
+            self.add(
+                label,
+                if chord { 0 } else { rhythm.flags },
+                if mute { 0 } else { n.nt.offs },
+            );
         }
         if chord {
             self.add(")", 0, 0);
-            if !keys && !dots.is_empty() {
+            if !dots.is_empty() {
                 self.add(dots, 0, 0);
             }
         }
@@ -435,18 +395,7 @@ impl Tokens {
     }
 }
 
-fn reserve(e: &ScoreEvent, mode: FollowTextMode) -> f32 {
-    if mode == FollowTextMode::KeyMap {
-        let marks = if e.kind == EventKind::Chord {
-            2
-        } else {
-            e.tuplet
-                .map_or(0, |(i, n)| usize::from(i == 0) + usize::from(i + 1 == n))
-        };
-        return e.notes.len() as f32 * (KEY_CAP + KEY_GAP) + marks as f32 * (KEY_MARK + KEY_GAP)
-            - KEY_GAP
-            + KEY_UNIT_GAP;
-    }
+fn reserve(e: &ScoreEvent, mode: FollowTextMode, stacked: bool) -> f32 {
     let accidental = e.notes.iter().filter(|n| n.nt.semitone.is_some()).count() as f32;
     if mode == FollowTextMode::Staff {
         19. + accidental * 9.
@@ -456,6 +405,8 @@ fn reserve(e: &ScoreEvent, mode: FollowTextMode) -> f32 {
             } else {
                 0.
             }
+    } else if stacked && e.kind == EventKind::Chord && e.notes.len() <= 6 {
+        32. + accidental.min(1.) * 9. + (e.beat_dur.floor() - 1.).clamp(0., 64.) as f32 * 18.
     } else {
         16. + e.notes.len() as f32 * 16.
             + accidental * 9.
@@ -470,6 +421,7 @@ fn segments(
     mode: FollowTextMode,
     width: f32,
     limit: usize,
+    stacked: bool,
 ) -> Vec<std::ops::Range<usize>> {
     let ev = &score.events;
     let mut out = Vec::new();
@@ -481,29 +433,30 @@ fn segments(
     let capacity = match mode {
         FollowTextMode::Staff => (width - 164.).max(140.),
         FollowTextMode::ScoreStyle => (width - 48.).max(120.),
-        FollowTextMode::KeyMap => (width - 2. * KEY_PADDING + KEY_UNIT_GAP).max(KEY_CAP),
     };
     while i < ev.len() && out.len() < limit {
         let first = &ev[i];
         let row = &score.lines[first.line];
         let mut end = i + 1;
-        while end < ev.len() && ev[end].line == first.line && ev[end].measure == first.measure {
+        while end < ev.len()
+            && ev[end].measure == first.measure
+            && score.lines[ev[end].line].layout_line == row.layout_line
+        {
             end += 1;
         }
         let sum = |slice: &[ScoreEvent]| slice.iter().map(|e| e.beat_dur).sum::<f64>();
-        let space = |slice: &[ScoreEvent]| slice.iter().map(|e| reserve(e, mode)).sum::<f32>();
+        let space =
+            |slice: &[ScoreEvent]| slice.iter().map(|e| reserve(e, mode, stacked)).sum::<f32>();
         let max_b = match mode {
             FollowTextMode::Staff => STAFF_SYSTEM_BEATS,
-            FollowTextMode::KeyMap => KEY_PHRASE_BEATS,
             _ if row.explicit || row.meter.is_some() => f64::INFINITY,
             _ => JIANPU_NO_BAR_TARGET_BEATS,
         };
         let bar_width = space(&ev[i..end]) + 16.;
         let bar_beats = sum(&ev[i..end]);
-        let split_line = i > start && ev[start].line != first.line;
+        let split_line = i > start && score.lines[ev[start].line].layout_line != row.layout_line;
         let full = i > start
             && (match mode {
-                FollowTextMode::KeyMap => true,
                 FollowTextMode::Staff => beats + bar_beats > max_b + 1e-6,
                 FollowTextMode::ScoreStyle => bars >= JIANPU_BARS_PER_CARD,
             } || used + bar_width > capacity);
@@ -515,18 +468,12 @@ fn segments(
             bars = 0;
         }
         bars += 1;
-        if mode != FollowTextMode::KeyMap {
-            used += 16.;
-        }
+        used += 16.;
         while i < end && out.len() < limit {
             let next = (i + ev[i].tuplet.map_or(1, |(_, n)| n)).min(end);
             let w = space(&ev[i..next]);
             let b = sum(&ev[i..next]);
-            let too_long = if mode == FollowTextMode::KeyMap {
-                beats >= max_b - 1e-6 || next - start > KEY_PHRASE_MAX_ITEMS
-            } else {
-                beats + b > max_b + 1e-6
-            };
+            let too_long = beats + b > max_b + 1e-6;
             if i > start && (too_long || used + w > capacity) {
                 out.push(start..i);
                 start = i;
@@ -545,32 +492,57 @@ fn segments(
     out
 }
 
+#[cfg(test)]
 pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize) -> ScorePreview {
+    layout(score, mode, width, limit, false)
+}
+
+pub fn layout(
+    score: &Score,
+    mode: FollowTextMode,
+    width: f32,
+    limit: usize,
+    stacked: bool,
+) -> ScorePreview {
     let mut preview = ScorePreview::default();
     let mut accidental_state = std::collections::BTreeMap::new();
     let mut last_bar = None;
     let mut last_key = None;
     let mut bar_start = 0.;
     let mut previous_arp = None::<(usize, usize)>;
-    for range in segments(score, mode, width, limit) {
+    for range in segments(score, mode, width, limit, stacked) {
         let slice = &score.events[range.clone()];
         let row = &score.lines[slice[0].line];
         let (ks, tonic, base, key_label) = key_sig_for_base(row.base, row.key.as_deref());
         let alters = key_alters_for_sig(ks);
+        let pulse = match row.meter {
+            Some((n, 8)) if n >= 6 && n % 3 == 0 => 1.5,
+            Some((_, d)) => 4. / d as f64,
+            None => 1.,
+        };
         let mut m = PreviewMeasure {
+            final_line: range.end == score.events.len(),
+            ends_bar: score
+                .events
+                .get(range.end)
+                .is_none_or(|next| next.measure != slice.last().unwrap().measure),
+            show_meter: preview
+                .measures
+                .last()
+                .is_none_or(|prev| prev.meter != row.meter),
             staff_key_sig: ks,
             staff_key_label: key_label,
             meter: row.meter,
             ..Default::default()
         };
         let mut tokens = Tokens::default();
-        let mut raw = Vec::new();
         let mut positions = Vec::new();
         let mut weight = 0.;
-        let mut unit_start = 0;
         let mut barlines = Vec::new();
+        let mut previous_source = None;
         let card = preview.measures.len();
         for (i, e) in slice.iter().enumerate() {
+            let source = &score.lines[e.line];
             let new_bar = last_bar != Some(e.measure);
             let bar_number = e.measure;
             if new_bar || last_key != Some(ks) {
@@ -584,19 +556,40 @@ pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize)
             if i == 0 {
                 m.bar_number = bar_number;
             }
-            if i == 0 || new_bar {
-                if let Some(s) = row.bars.get(e.bar) {
-                    if s.len() < 1024 {
-                        raw.push(s.as_str());
-                    }
+            if i > 0 && new_bar {
+                barlines.push(i);
+            }
+            // 变速处接续原文，只有实际小节边界才显示分隔符。
+            for line in e.line..=e.last_line {
+                let bar = if line == e.line { e.bar } else { 0 };
+                if previous_source == Some((line, bar)) {
+                    continue;
                 }
-                if i > 0 {
-                    barlines.push(i);
+                previous_source = Some((line, bar));
+                if !score.lines[line].has_events {
+                    continue;
+                }
+                let row = &score.lines[line];
+                if let Some(s) = row
+                    .bars
+                    .get(bar)
+                    .filter(|s| !s.is_empty() && s.len() < 1024)
+                {
+                    if !m.raw_source.is_empty() {
+                        m.raw_source.push_str(if new_bar && line == e.line {
+                            " | "
+                        } else {
+                            " "
+                        });
+                    }
+                    m.raw_source.push_str(s);
                 }
             }
             let (mut a, mut b) = tokens.append(e, mode);
             if mode != FollowTextMode::Staff {
-                m.stacked_rows = m.stacked_rows.max(e.notes.len());
+                if e.notes.len() <= 6 {
+                    m.stacked_rows = m.stacked_rows.max(e.notes.len());
+                }
                 for (k, n) in e.notes.iter().enumerate() {
                     if n.nt.tied {
                         m.tied_tokens
@@ -663,14 +656,10 @@ pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize)
                 .get(range.start + i + 1)
                 .map_or(true, |n| n.measure != e.measure);
             if mode == FollowTextMode::ScoreStyle
-                && (row.explicit || row.meter.is_some())
+                && (source.explicit || source.meter.is_some())
                 && end_bar
             {
                 tokens.add("|", 0, 0);
-            }
-            if mode == FollowTextMode::KeyMap || e.tuplet.map_or(true, |(j, n)| j + 1 == n) {
-                m.wrap_units.push((unit_start, tokens.text.len() - 1));
-                unit_start = tokens.text.len();
             }
             // 琶音移动光标，独立声部保留各自的真实结束位置。
             let start = e.start_ms.round_ties_even();
@@ -688,6 +677,12 @@ pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize)
             }
             previous_arp = Some((card, m.groups.len()));
             m.groups.push(HighlightGroup {
+                pulse: (
+                    e.measure,
+                    ((e.start_beat - bar_start + 1e-6) / pulse).floor() as i64,
+                ),
+                tuplet: e.tuplet,
+                beats: e.beat_dur,
                 tok_start: a,
                 tok_end: b,
                 start_ms: start,
@@ -717,7 +712,6 @@ pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize)
         m.jp_under = tokens.under;
         m.jp_up_dots = tokens.up;
         m.jp_dn_dots = tokens.down;
-        m.raw_source = raw.join(" | ");
         for (group, g) in m.groups.iter().enumerate() {
             preview.index.push(Cursor {
                 start: g.start_ms,
@@ -726,7 +720,6 @@ pub fn from_score(score: &Score, mode: FollowTextMode, width: f32, limit: usize)
                 group,
             });
         }
-        preview.stack_size = preview.stack_size.max(m.stacked_rows.min(6));
         preview.measures.push(m);
     }
     preview.index.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -761,11 +754,7 @@ mod tests {
         let p = parse_sheet("bpm=120 1 -------1 3 -------1", 0);
         assert_eq!(p.duration_ms, 2000);
         assert_eq!(p.note_count, 2);
-        for mode in [
-            FollowTextMode::Staff,
-            FollowTextMode::KeyMap,
-            FollowTextMode::ScoreStyle,
-        ] {
+        for mode in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
             let v = from_score(&p.score, mode, 640., usize::MAX);
             for ms in [500, 750, 999, 1500, 1999] {
                 let (_, span, rest) = v.follow_at(ms);
@@ -781,6 +770,8 @@ mod tests {
     fn tempo_lines_keep_measure_and_compound_lengths_split_only_for_display() {
         let p = parse_sheet("meter=3/4\nbpm=120\n1#\nbpm=60\n1 2- 3//-////", 0);
         let st = from_score(&p.score, FollowTextMode::Staff, 900., usize::MAX);
+        assert_eq!(st.measures.len(), 1);
+        assert_eq!(st.measures[0].staff_bar_fracs.len(), 1);
         let notes: Vec<_> = st.measures.iter().flat_map(|m| &m.staff_events).collect();
         assert_eq!(
             notes.iter().map(|e| e.bar).collect::<Vec<_>>(),
@@ -792,8 +783,68 @@ mod tests {
         assert_eq!(p.notes.len(), 4);
         assert_eq!(p.notes[2].time, 2000);
         let jp = from_score(&p.score, FollowTextMode::ScoreStyle, 900., usize::MAX);
-        assert!(!jp.measures[0].text.ends_with('|'));
-        assert_eq!(jp.measures[1].text.matches('|').count(), 2);
+        assert_eq!(jp.measures.len(), 1);
+        assert_eq!(jp.measures[0].text.matches('|').count(), 2);
+        assert_eq!(jp.measures[0].raw_source, "1# 1 2- 3//-////");
+    }
+
+    #[test]
+    fn dense_tempo_changes_preserve_layout_and_follow_times() {
+        let dense = parse_sheet(
+            &format!("meter=4/4\n{}", "bpm=120\n1/\nbpm=60\n& 1/\n".repeat(16)),
+            0,
+        );
+        let plain = parse_sheet(&format!("meter=4/4\n{}", "1 ".repeat(16)), 0);
+        assert_eq!(dense.note_count, 16);
+        assert_eq!(dense.duration_ms, 12000);
+        for mode in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
+            for width in [380., 1200.] {
+                let v = from_score(&dense.score, mode, width, usize::MAX);
+                let reference = from_score(&plain.score, mode, width, usize::MAX);
+                assert_eq!(v.texts(), reference.texts());
+                assert_eq!(v.index.len(), 16);
+                assert_eq!(v.measures[0].groups[0].end_ms, 750.);
+                for (card, m) in v.measures.iter().enumerate() {
+                    for g in &m.groups {
+                        let expected = (card, Some((g.tok_start, g.tok_end)), false);
+                        assert_eq!(v.follow_at(g.start_ms as i64), expected);
+                        assert_eq!(v.follow_at(g.end_ms as i64 - 1), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_fragments_merge_only_complete_sustains() {
+        let src="meter=4/4\nbpm=120\n( 1 3 )/\nbpm=60\n( & 1 & 3 )/\nbpm=90\n( & 1 3 )/\nbpm=110\n( & 1 3 )/ |";
+        let p = parse_sheet(src, 0);
+        let st = from_score(&p.score, FollowTextMode::Staff, 720., 10);
+        assert_eq!(st.measures[0].groups.len(), 3);
+        assert_eq!(st.measures[0].groups[0].end_ms, 750.);
+        assert_eq!(st.measures[0].staff_events[0].dur_beats, 1.);
+        assert!(st.measures[0].raw_source.contains("( & 1 & 3 )/"));
+        assert_eq!(p.note_count, 4);
+        let v = build_score_preview(
+            "meter=4/4\n-------1/\nbpm=110\n-------1/\nbpm=90\n1/\nbpm=100\n1/ |",
+            FollowTextMode::ScoreStyle,
+            5,
+        );
+        assert_eq!(v.measures[0].text, "0 1 1 |");
+    }
+
+    #[test]
+    fn tempo_continuations_preserve_bars_and_manual_breaks() {
+        let src = "1\nbpm=80\n2 |\nbpm=85\n3\n4\nbpm=90\n1=G\n5\nbpm=95\nmeter=3/4\n6\nbpm=100\nrollback=1\n7";
+        for mode in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
+            let v = build_score_preview(src, mode, 20);
+            assert_eq!(v.measures.len(), 5);
+            assert_eq!(v.measures[0].raw_source, "1 2 | 3");
+            assert_eq!(v.measures[1].raw_source, "4");
+            assert_eq!(v.measures[2].staff_key_label, "1=G");
+            assert_eq!(v.measures[3].meter, Some((3, 4)));
+            assert_eq!(v.measures[4].raw_source, "7");
+        }
     }
     #[test]
     fn duration_signs_and_tonal_state() {
@@ -828,11 +879,7 @@ mod tests {
     fn all_modes_reach_long_score_tail_and_keep_tuplets_whole() {
         for lines in [500, 2_000] {
             let p = parse_sheet(&"1 2 3 4 | 5 6 7 1 |\n".repeat(lines), 0);
-            for mode in [
-                FollowTextMode::Staff,
-                FollowTextMode::KeyMap,
-                FollowTextMode::ScoreStyle,
-            ] {
+            for mode in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
                 let v = from_score(&p.score, mode, 620., usize::MAX);
                 let (i, s, _) = v.follow_at(p.duration_ms - 1);
                 assert_eq!(i + 1, v.measures.len());
@@ -886,26 +933,6 @@ mod tests {
             p.measures[0].text.contains('|'),
             "explicit bar separator shown"
         );
-        // KeyMap never crosses `|` bar boundaries: 2 bars => 2 key phrase cards.
-        let k = build_score_preview(src, FollowTextMode::KeyMap, 60);
-        assert_eq!(
-            k.measures.len(),
-            3,
-            "4-beat bar splits into two 2-beat phrases plus 2-beat bar 2"
-        );
-        assert!(
-            !k.measures[0].raw_source.contains("( 1"),
-            "card 0 only bar 1"
-        );
-        assert!(
-            k.measures[2].raw_source.contains("( 1 -3 5 )"),
-            "card 2 bar 2"
-        );
-        assert!(
-            !k.measures[2].text.contains("3 4"),
-            "bar 2 card does not mix bar 1 notes"
-        );
-
         let q = build_score_preview("1 2 #1 3 4\n", FollowTextMode::ScoreStyle, 60);
         assert_eq!(q.measures.len(), 1, "short no-bar line fits one jianpu row");
     }
@@ -928,11 +955,7 @@ mod tests {
     #[test]
     fn bracket_groups_never_split_across_measures() {
         let text = "( 1 3 5 ) ( 2 4 6 ) ( 3 5 7 ) ( 1 4 6 ) | ( 2 3 5 ) ( 4 5 7 ) |";
-        for mode in [
-            FollowTextMode::Staff,
-            FollowTextMode::KeyMap,
-            FollowTextMode::ScoreStyle,
-        ] {
+        for mode in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
             let prev = build_score_preview(text, mode, 240);
             assert!(!prev.measures.is_empty());
             for m in &prev.measures {
@@ -949,20 +972,16 @@ mod tests {
                     assert_ne!(toks[g.tok_end], "}");
                 }
             }
-            // Every wrap unit must also be paren-balanced (chords never split across lines).
-            for m in &prev.measures {
-                if mode == FollowTextMode::Staff {
-                    continue;
-                }
-                let toks: Vec<&str> = m.text.split_whitespace().collect();
-                for &(us, ue) in &m.wrap_units {
-                    let slice = &toks[us..=ue];
-                    assert_eq!(
-                        slice.iter().filter(|t| **t == "(").count(),
-                        slice.iter().filter(|t| **t == ")").count(),
-                        "wrap unit splits chord parens: {:?}",
-                        slice
-                    );
+            if mode == FollowTextMode::ScoreStyle {
+                for m in &prev.measures {
+                    let toks: Vec<_> = m.text.split_whitespace().collect();
+                    for g in &m.groups {
+                        let slice = &toks[g.tok_start..=g.tok_end];
+                        assert_eq!(
+                            slice.iter().filter(|t| **t == "(").count(),
+                            slice.iter().filter(|t| **t == ")").count()
+                        );
+                    }
                 }
             }
         }
@@ -974,9 +993,6 @@ mod tests {
             "2 bars group into 1 jianpu phrase card"
         );
         assert_eq!(prev_bar.measures[0].text, "( 1 3 5 ) 2 | 3 |");
-        let key_bar = build_score_preview("( 1 3 5 ) 2 | 3", FollowTextMode::KeyMap, 240);
-        assert_eq!(key_bar.measures.len(), 2, "KeyMap never merges across |");
-
         // Jianpu octave dots and underline metadata replace +/- octave prefixes and / slashes.
         let p = build_score_preview("1=C\n-6#- 2 | ~4 +5", FollowTextMode::ScoreStyle, 240);
         let m0 = &p.measures[0];
@@ -1000,19 +1016,18 @@ mod tests {
             .iter()
             .any(|m| m.jp_up_dots.iter().any(|&d| d == 1));
         assert!(up_dot_ok, "high octave +5 draws one octave dot above");
-        // Multi-bar line with 9 bars => ceil(9/4) = 3 jianpu cards; max_measures caps KeyMap cards.
+        // Multi-bar line with 9 bars => ceil(9/4) = 3 jianpu cards.
         let nine_bars = "1 2 3 4 | ".repeat(9);
         let sc9 = build_score_preview(&nine_bars, FollowTextMode::ScoreStyle, 240);
         assert_eq!(sc9.measures.len(), 3, "9 bars -> 4 + 4 + 1 jianpu cards");
-        let k9 = build_score_preview(&nine_bars, FollowTextMode::KeyMap, 2);
+        let k9 = build_score_preview(&nine_bars, FollowTextMode::Staff, 2);
         assert_eq!(k9.measures.len(), 2, "max_measures respected");
     }
 
     #[test]
-    fn three_modes_render_staff_keymap_and_score_style() {
+    fn both_modes_render_staff_and_score_style() {
         let src = "1=C\n( 1 3 5 ) -1// 0 ~2 +4# -6b-";
         let st = build_score_preview(src, FollowTextMode::Staff, 10);
-        let key = build_score_preview(src, FollowTextMode::KeyMap, 10);
         let sc = build_score_preview(src, FollowTextMode::ScoreStyle, 10);
 
         assert!(st
@@ -1024,24 +1039,6 @@ mod tests {
             .measures
             .iter()
             .any(|m| m.staff_events.iter().any(|e| e.is_rest)));
-
-        let base = 60;
-        let k_d1 = ScoreEvent::key_label(&ScoreNote {
-            nt: parse_note_token("1").unwrap(),
-            tune: base + BASE_OFFSET[1],
-        });
-        let k_m1 = ScoreEvent::key_label(&ScoreNote {
-            nt: parse_note_token("-1").unwrap(),
-            tune: base - 12 + BASE_OFFSET[1],
-        });
-        let joined = key.texts().join(" ");
-        assert!(
-            joined.contains("( Z C B )"),
-            "key map chord tokens: {joined}"
-        );
-        assert!(joined.contains(&k_d1) && joined.contains(&k_m1));
-        assert!(joined.contains('0'), "rest 0 preserved: {joined}");
-        assert!(!joined.contains('~'), "arpeggio marker stripped: {joined}");
 
         // ScoreStyle: clean jianpu labels (no '/' or '+' octave text), vector underline/dot data.
         let sc_txt = sc.texts().join(" ");
@@ -1090,13 +1087,6 @@ mod tests {
             mt.jp_under[mt.groups[1].tok_start], 2,
             "7b// has two underline bars"
         );
-
-        let wide = build_score_preview("- -1 +++1 0", FollowTextMode::KeyMap, 10);
-        let wtxt = wide.texts().join(" ");
-        assert!(
-            wtxt.contains('·') || wtxt.contains('0'),
-            "range placeholder check: {wtxt}"
-        );
     }
 
     #[test]
@@ -1141,14 +1131,13 @@ mod tests {
     }
 
     #[test]
-    fn rest_advances_position_with_rest_flag_and_keymap_zero() {
+    fn rest_advances_position_with_rest_flag() {
         let src = "1 0 2";
-        // KeyMap 2-beat phrase split: "1 0" (2 beats) then "2" in the next phrase card.
-        let prev = build_score_preview(src, FollowTextMode::KeyMap, 5);
-        assert_eq!(prev.measures.len(), 2);
+        let prev = build_score_preview(src, FollowTextMode::ScoreStyle, 5);
+        assert_eq!(prev.measures.len(), 1);
         let m0 = &prev.measures[0];
-        assert_eq!(m0.text, "Z 0");
-        assert_eq!(m0.groups.len(), 2);
+        assert_eq!(m0.text, "1 0 2");
+        assert_eq!(m0.groups.len(), 3);
         assert!(m0.groups[1].is_rest);
         assert!(!m0.groups[0].is_rest);
         let mid_rest = ((m0.groups[1].start_ms + m0.groups[1].end_ms) * 0.5) as i64;
@@ -1159,20 +1148,18 @@ mod tests {
             "cursor inside rest window carries is_rest"
         );
 
-        let m1 = &prev.measures[1];
-        assert_eq!(m1.text, "X");
-        let mid_n = ((m1.groups[0].start_ms + m1.groups[0].end_ms) * 0.5) as i64;
         assert_eq!(
-            prev.follow_at(mid_n),
-            (1, Some((0, 0)), false),
-            "next phrase card lights on its timeline window"
+            prev.follow_at(m0.groups[2].start_ms as i64),
+            (0, Some((2, 2)), false)
         );
     }
 
     #[test]
     fn staff_is_default_mode_and_ini_roundtrips() {
         assert_eq!(FollowTextMode::default(), FollowTextMode::Staff);
-        assert_eq!(FOLLOW_MODE_LABELS, ["五线谱", "按键映射", "乐谱样式"]);
+        assert_eq!(FOLLOW_MODE_LABELS, ["五线谱", "简谱"]);
+        assert_eq!(FollowTextMode::from_ini("key"), FollowTextMode::Staff);
+        assert_eq!(FollowTextMode::from_ini("2"), FollowTextMode::ScoreStyle);
         assert_eq!(FollowTextMode::from_ini("staff"), FollowTextMode::Staff);
         assert_eq!(
             FollowTextMode::from_ini("raw"),
@@ -1180,11 +1167,7 @@ mod tests {
             "legacy raw migrates to staff"
         );
         assert_eq!(FollowTextMode::from_ini("unknown"), FollowTextMode::Staff);
-        for m in [
-            FollowTextMode::Staff,
-            FollowTextMode::KeyMap,
-            FollowTextMode::ScoreStyle,
-        ] {
+        for m in [FollowTextMode::Staff, FollowTextMode::ScoreStyle] {
             assert_eq!(FollowTextMode::from_ini(m.ini_str()), m);
             assert_eq!(FollowTextMode::from_index(m.index()), m);
             assert_eq!(m.label(), FOLLOW_MODE_LABELS[m.index()]);
@@ -1262,15 +1245,13 @@ mod tests {
     }
 
     #[test]
-    fn three_modes_have_independent_segmentation_but_identical_timeline() {
+    fn both_modes_have_independent_segmentation_but_identical_timeline() {
         // 4 complete 4-beat bars on one source line.
         let src = "bpm=120\n1=G\n| 1 2 3 4 | 5 6 7 1 | ( 1 3 5 )- 5/ 6/ 7 | 0 2/ 3/ 4 |";
         let st = build_score_preview(src, FollowTextMode::Staff, 60);
-        let key = build_score_preview(src, FollowTextMode::KeyMap, 60);
         let sc = build_score_preview(src, FollowTextMode::ScoreStyle, 60);
 
         // Independent segment counts: Staff 4 bars @8-beat systems => 2 cards;
-        // KeyMap 2-beat phrases per bar => 8 cards; ScoreStyle 4-bar phrase => 1 card.
         assert_eq!(
             st.measures.len(),
             2,
@@ -1278,17 +1259,11 @@ mod tests {
             st.measures.len()
         );
         assert_eq!(
-            key.measures.len(),
-            8,
-            "KeyMap splits each 4-beat bar into two 2-beat phrases: {}",
-            key.measures.len()
-        );
-        assert_eq!(
             sc.measures.len(),
             1,
             "ScoreStyle combines 4 bars into one full-width jianpu row"
         );
-        assert_ne!(st.measures.len(), key.measures.len());
+        assert_ne!(st.measures.len(), sc.measures.len());
 
         // Staff 1st system spans bars 1-2: exactly one internal barline and slot-centered x positions.
         let s0 = &st.measures[0];
@@ -1309,25 +1284,6 @@ mod tests {
             );
         }
 
-        // KeyMap never crosses bars and never splits a chord group inside one phrase card.
-        for m in &key.measures {
-            let bars_hit = ["1 2 3 4", "5 6 7 1", "( 1 3 5 )", "0 2/ 3/ 4"]
-                .iter()
-                .filter(|b| m.raw_source.contains(**b))
-                .count();
-            assert_eq!(
-                bars_hit, 1,
-                "KeyMap card belongs to exactly one bar: {}",
-                m.raw_source
-            );
-            assert_eq!(m.text.matches('(').count(), m.text.matches(')').count());
-        }
-        let chord_key_cards = key.measures.iter().filter(|m| m.text.contains('(')).count();
-        assert_eq!(
-            chord_key_cards, 1,
-            "chord (1 3 5) kept together in one key phrase card"
-        );
-
         // ScoreStyle: explicit | separators (4 bars => 4 trailing | tokens), chord whole group in one unit.
         let toks: Vec<&str> = sc.measures[0].text.split_whitespace().collect();
         assert_eq!(
@@ -1347,7 +1303,7 @@ mod tests {
             "long chord extension dash included in chord span"
         );
 
-        // Crucial invariant: all three modes emit the EXACT same ordered timeline events
+        // Crucial invariant: both modes emit the EXACT same ordered timeline events
         // (start_ms and is_rest), and every group lights inside its own card via follow_at.
         let ev_seq = |p: &ScorePreview| {
             let mut v: Vec<(i64, bool, f64)> = p
@@ -1362,12 +1318,10 @@ mod tests {
             v.sort_by(|a, b| a.0.cmp(&b.0));
             v
         };
-        let (es, ek, ec) = (ev_seq(&st), ev_seq(&key), ev_seq(&sc));
-        assert_eq!(es.len(), ek.len());
-        assert_eq!(es, ek, "Staff and KeyMap timelines identical");
+        let (es, ec) = (ev_seq(&st), ev_seq(&sc));
         assert_eq!(es, ec, "Staff and ScoreStyle timelines identical");
 
-        for p in [&st, &key, &sc] {
+        for p in [&st, &sc] {
             for m in p.measures.iter() {
                 for g in m.groups.iter() {
                     if g.end_ms - g.start_ms >= 4.0 {
@@ -1388,10 +1342,10 @@ mod tests {
                 assert_eq!(fmi, mi, "Staff follow_at points to card owning group");
             }
         }
-        for (mi, m) in key.measures.iter().enumerate() {
+        for (mi, m) in sc.measures.iter().enumerate() {
             for g in &m.groups {
                 let pos = (g.start_ms + 2.0) as i64;
-                assert_eq!(key.follow_at(pos).0, mi);
+                assert_eq!(sc.follow_at(pos).0, mi);
             }
         }
     }

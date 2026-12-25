@@ -296,6 +296,7 @@ pub(crate) struct ScoreEvent {
     pub beat_dur: f64,
     pub start_beat: f64,
     pub line: usize,
+    pub last_line: usize,
     pub bar: usize,
     pub measure: usize,
     pub tuplet: Option<(usize, usize)>,
@@ -305,6 +306,9 @@ pub(crate) struct ScoreEvent {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScoreLine {
+    /// 变速指令可将同一谱行分成多个源码行，原行号仍用于回查谱面文本。
+    pub layout_line: usize,
+    pub has_events: bool,
     pub key: Option<String>,
     pub base: i32,
     pub meter: Option<(u8, u8)>,
@@ -340,7 +344,7 @@ impl Score {
                 if l == e.line {
                     b != e.bar
                 } else {
-                    line.meter.is_none()
+                    (line.meter.is_none() && line.layout_line != self.lines[l].layout_line)
                         || line.meter != self.lines[l].meter
                         || e.bar > 0
                         || b + 1 < self.lines[l].bars.len()
@@ -386,6 +390,68 @@ impl Score {
             }
             self.events.push(e);
         }
+        self.join_tempo_fragments();
+    }
+
+    /// 速度指令把长音和静音切成碎片。只在小节内合并能用单个音值记谱的连续片段。
+    /// 明确重奏、声部增减、连音组和手写分行都保留。毫秒时长取实际首尾时间。
+    fn join_tempo_fragments(&mut self) {
+        let mut read = 0;
+        let mut write = 0;
+        while read < self.events.len() {
+            let first = &self.events[read];
+            let mut last = read;
+            let mut beats = first.beat_dur;
+            if first.tuplet.is_none() && !first.notes[0].nt.arpeggio {
+                // 只查看一枚全音符内最多 64 个量化片段。
+                for j in read + 1..self.events.len().min(read + 64) {
+                    let next = &self.events[j];
+                    let prev = &self.events[j - 1];
+                    beats += next.beat_dur;
+                    if beats > 4. + 1e-6
+                        || first.measure != next.measure
+                        || self.lines[first.line].layout_line != self.lines[next.line].layout_line
+                        || next.tuplet.is_some()
+                        || next.notes[0].nt.arpeggio
+                        || first.kind != next.kind
+                        || first.silent != next.silent
+                        || (prev.start_ms + prev.dur_ms - next.start_ms).abs() > 1e-5
+                        || first.notes.len() != next.notes.len()
+                        || !first.silent
+                            && !first
+                                .notes
+                                .iter()
+                                .zip(&next.notes)
+                                .all(|(a, b)| b.nt.tied && a.tune == b.tune)
+                    {
+                        break;
+                    }
+                    if first.line != next.line
+                        && NOTATED_LENGTHS
+                            .iter()
+                            .any(|&k| (beats * 16. - k as f64).abs() < 1e-6)
+                    {
+                        last = j;
+                    }
+                }
+            }
+            if last != read {
+                let end = &self.events[last];
+                let (beat, ms, line) = (
+                    end.start_beat + end.beat_dur,
+                    end.start_ms + end.dur_ms,
+                    end.line,
+                );
+                let e = &mut self.events[read];
+                e.beat_dur = beat - e.start_beat;
+                e.dur_ms = ms - e.start_ms;
+                e.last_line = line;
+            }
+            self.events.swap(write, read);
+            write += 1;
+            read = last + 1;
+        }
+        self.events.truncate(write);
     }
 
     pub fn beat_at(&self, pos: i64) -> f64 {
@@ -648,6 +714,7 @@ pub fn parse_sheet(content: &str, instrument: u8) -> ParsedSheet {
 
 struct Parser {
     score: Score,
+    pending_tempo: bool,
     marker: Option<String>,
     meter: Option<(u8, u8)>,
     bar: usize,
@@ -682,6 +749,7 @@ impl Parser {
         timeline.instrument(instrument);
         Parser {
             score: Score::default(),
+            pending_tempo: false,
             marker: None,
             meter: None,
             bar: 0,
@@ -717,6 +785,7 @@ impl Parser {
         // command order in the original: bpm -> key -> rollback, all before notes.
         if let Some(bpm) = find_bpm(line) {
             if bpm > 30 && bpm < 600 {
+                self.pending_tempo = true;
                 self.beat_time = (60000.0 / bpm as f64 * 100.0).round_ties_even() / 100.0;
             }
         }
@@ -756,7 +825,21 @@ impl Parser {
                 .push((self.beat, self.note_delay, self.beat_time));
         }
         self.bar = 0;
+        // BPM 可单独成行或与音符同行。只接续调号、拍号不变且时间连续的谱行。
+        let mut layout_line = self.score.lines.len();
+        if let Some(prev) = self.score.events.last().filter(|_| self.pending_tempo) {
+            let row = &self.score.lines[prev.line];
+            if row.key == self.marker
+                && row.base == self.base
+                && row.meter == self.meter
+                && (prev.start_ms + prev.dur_ms - self.note_delay).abs() < 1e-6
+            {
+                layout_line = row.layout_line;
+            }
+        }
         self.score.lines.push(ScoreLine {
+            layout_line,
+            has_events: false,
             key: self.marker.clone(),
             base: self.base,
             meter: self.meter,
@@ -818,6 +901,8 @@ impl Parser {
         if notes.is_empty() {
             return;
         }
+        self.pending_tempo = false;
+        self.score.lines.last_mut().unwrap().has_events = true;
         let silent = notes.iter().all(|n| {
             midi_note_byte(n.tune).is_none()
                 && n.nt.offs == -7
@@ -833,6 +918,7 @@ impl Parser {
             dur_ms: dur,
             beat_dur: beats,
             line: self.score.lines.len() - 1,
+            last_line: self.score.lines.len() - 1,
             bar: self.bar,
             measure: 0,
             tuplet,

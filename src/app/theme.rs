@@ -1395,6 +1395,25 @@ pub(super) const UI_FONT_ID: &str = "huakang_pop_w5";
 pub(super) fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
+    // 乐谱专用字体，保留原有界面与编辑器的字体栈。
+    fonts.font_data.insert(
+        "Bravura".into(),
+        egui::FontData::from_static(include_bytes!("../../assets/fonts/Bravura.otf")),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("Bravura".into()), vec!["Bravura".into()]);
+    let mut digits = fonts.families[&FontFamily::Proportional].clone();
+    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\timesbd.ttf") {
+        fonts
+            .font_data
+            .insert("score_digits".into(), egui::FontData::from_owned(data));
+        digits.insert(0, "score_digits".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("Jianpu".into()), digits);
+
     // Single bundled UI face: 华康POP1体W5-简体 is used for every piece of
     // text (titles, buttons, lists, settings, editor). It is embedded into
     // the exe so rendering never depends on system-installed fonts.

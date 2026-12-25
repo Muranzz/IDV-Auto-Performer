@@ -803,12 +803,6 @@ fn paint_setup_page(ui: &mut egui::Ui, form: &mut SetupForm, cat: usize, t: &Pal
                     &mut c.predict,
                 );
                 if c.predict {
-                    g.choice(
-                        "提示位置",
-                        "仅控制淡金色标记，文字提示单独设置",
-                        &["两处都显示", "按键映射", "底部琴键"],
-                        &mut c.position,
-                    );
                     g.preset(
                         "提前时间",
                         "按实际播放速度计算，单位为毫秒",
@@ -1002,7 +996,7 @@ fn paint_setup_page(ui: &mut egui::Ui, form: &mut SetupForm, cat: usize, t: &Pal
                 (43., meta::NAME_EN, 11., t.body),
                 (
                     66.,
-                    "开发者  慕然     ·     MIT License     ·     第五人格 36 键自动演奏",
+                    "开发者  慕然     ·     MIT License     ·     Bravura 字体  SIL OFL 1.1",
                     11.,
                     t.muted,
                 ),
@@ -1013,6 +1007,17 @@ fn paint_setup_page(ui: &mut egui::Ui, form: &mut SetupForm, cat: usize, t: &Pal
                     text,
                     FontId::proportional(size),
                     col,
+                );
+            }
+            if ui
+                .interact(info, ui.id().with("score_font_license"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("查看 Bravura 字体许可")
+                .clicked()
+            {
+                open_bundled_text(
+                    "Bravura-LICENSE.txt",
+                    include_str!("../../assets/fonts/Bravura-LICENSE.txt"),
                 );
             }
             group(ui, t, "快捷键", |g| {
@@ -1329,13 +1334,10 @@ fn setup_panel(
     }
     let color = if error.is_some() { t.warn } else { t.muted };
     let cfg = &form.config;
-    let missing_target = *cat == 2
-        && cfg.cues.predict
-        && (cfg.cues.position == 2
-            || form.follow_text_mode != crate::score_view::FollowTextMode::KeyMap.index())
-        && (cfg.cues.position == 1 || !form.default_show_keys);
+    let missing_target =
+        *cat == 2 && cfg.cues.predict && !cfg.cues.ruler && !form.default_show_keys;
     let msg = error.unwrap_or(if missing_target {
-        "请在「演奏跟谱」中显示对应谱面或琴键，才能看到淡金色提示"
+        "请开启顶部按键提示或展开底部琴键查看预测"
     } else {
         "主题即时预览，按 Ctrl+S 保存全部设置"
     });
@@ -1688,16 +1690,12 @@ mod modal_tests {
         assert!(!form.config.cues.predict && !form.config.cues.split_held);
         click_setting(&ctx, &mut form, &mut cat, "开启按键预测");
         click_setting(&ctx, &mut form, &mut cat, "500");
-        click_setting(&ctx, &mut form, &mut cat, "底部琴键");
         click_setting(&ctx, &mut form, &mut cat, "开启按键预测");
         assert!(!form.config.cues.predict);
         let (_, text) = setup_frame(&ctx, &mut form, &mut cat, vec![]);
         assert!(!text.iter().any(|(s, _)| s == "提前时间" || s == "提示位置"));
         click_setting(&ctx, &mut form, &mut cat, "开启按键预测");
-        assert_eq!(
-            (form.config.cues.lead_ms, form.config.cues.position),
-            (500, 2)
-        );
+        assert_eq!(form.config.cues.lead_ms, 500);
         assert_eq!(
             click_setting(&ctx, &mut form, &mut cat, "恢复本页默认值"),
             SetupAction::Reset

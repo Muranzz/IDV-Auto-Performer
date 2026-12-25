@@ -140,7 +140,7 @@ pub struct ConvertOptions {
     pub key: Option<String>,
     /// `None` = 用 [`ParsedMidiFile::initial_bpm`]；最终 clamp 到 31..=599。
     pub bpm: Option<f64>,
-    /// `None` = 自动整八度偏移（-2..=2 内选使最多音符落入 48..=83 的方案）；
+    /// `None` = 自动整八度偏移（优先让最多音符落入 48..=83）；
     /// `Some(半音数)` = 直接使用该半音偏移。
     pub transpose: Option<i32>,
     /// `true` = 把区间外的音按八度折叠进 48..=83（统计 `folded_notes`）；
@@ -197,6 +197,8 @@ pub struct ConvertResult {
     pub merged_notes: usize,
     pub filtered_notes: usize,
     pub shortened_notes: usize,
+    /// shortened_notes 中只缩短踏板余音的数量。
+    pub shortened_pedal_tails: usize,
     pub lengthened_notes: usize,
     /// 量化后的发音组（onset 组）数。
     pub chord_count: usize,
@@ -294,12 +296,14 @@ pub fn parse_midi_bytes(data: &[u8]) -> Result<ParsedMidiFile, String> {
     let mut track_infos: Vec<TrackInfo> = Vec::new();
     let mut tempo_change_count = 0usize;
     let mut changes = Vec::new();
-    let mut pedals = BTreeMap::<(usize, u8), Vec<(i64, i64)>>::new();
+    let mut pedal_events = BTreeMap::<(usize, u8), Vec<(i64, bool)>>::new();
+    let mut sequence_ends = vec![0_i64; raw_tracks.len()];
     let mut repaired = 0;
 
     for (ti, raw) in raw_tracks.iter().enumerate() {
         let notes = extract_notes(raw, division, ti, &mut repaired);
-        let mut down = [None; 16];
+        // 格式 0/1 的同一 MIDI 通道共享踏板，包括单独的控制轨。
+        let sequence = if format == 2 { ti } else { 0 };
 
         for ev in raw {
             match *ev {
@@ -309,22 +313,13 @@ pub fn parse_midi_bytes(data: &[u8]) -> Result<ParsedMidiFile, String> {
                 }
                 RawEvent::Change(tick, c) => changes.push((ti, tick, c)),
                 RawEvent::Pedal(tick, ch, on) => {
-                    let slot = &mut down[ch as usize];
-                    if on {
-                        slot.get_or_insert(tick);
-                    } else if let Some(start) = slot.take() {
-                        pedals.entry((ti, ch)).or_default().push((start, tick));
-                    }
+                    pedal_events
+                        .entry((sequence, ch))
+                        .or_default()
+                        .push((tick, on));
                 }
                 RawEvent::End(tick) => {
-                    for (ch, start) in down.iter_mut().enumerate() {
-                        if let Some(start) = start.take() {
-                            pedals
-                                .entry((ti, ch as u8))
-                                .or_default()
-                                .push((start, tick));
-                        }
-                    }
+                    sequence_ends[sequence] = sequence_ends[sequence].max(tick);
                 }
                 _ => {}
             }
@@ -351,6 +346,23 @@ pub fn parse_midi_bytes(data: &[u8]) -> Result<ParsedMidiFile, String> {
         tracks.push(notes);
     }
 
+    let mut pedals = BTreeMap::new();
+    for ((sequence, ch), mut events) in pedal_events {
+        events.sort_by_key(|&(tick, _)| tick);
+        let mut down = None;
+        let mut intervals = Vec::new();
+        events.push((sequence_ends[sequence], false));
+        for (tick, on) in events {
+            if on {
+                down.get_or_insert(tick);
+            } else if let Some(start) = down.take() {
+                if tick > start {
+                    intervals.push((start, tick));
+                }
+            }
+        }
+        pedals.insert((sequence, ch), intervals);
+    }
     changes.sort_by_key(|x| x.1);
     let initial_bpm = changes
         .iter()
@@ -715,19 +727,7 @@ pub fn convert_midi_to_jianpu(
                 filtered_notes += 1;
                 continue;
             }
-            let mut note = n.clone();
-            if opts.sustain {
-                if let Some(intervals) = file.pedals.get(&(track, n.channel)) {
-                    let tick = ((n.start_beat + n.dur_beats) * file.division as f64).round() as i64;
-                    let i = intervals.partition_point(|&(_, end)| end <= tick);
-                    if let Some(&(start, end)) = intervals.get(i) {
-                        if start <= tick {
-                            note.dur_beats = end as f64 / file.division as f64 - n.start_beat;
-                        }
-                    }
-                }
-            }
-            original.push(note);
+            original.push(n.clone());
         }
     }
     if original.is_empty() {
@@ -740,6 +740,7 @@ pub fn convert_midi_to_jianpu(
     }
     let mut kept = Vec::new();
     let mut source_pitch = Vec::new();
+    let mut releases = Vec::new();
     let mut dropped_notes = 0;
     let mut folded_notes = 0;
     for mut n in original {
@@ -755,6 +756,20 @@ pub fn convert_midi_to_jianpu(
             }
             while p > RANGE_HIGH {
                 p -= 12;
+            }
+        }
+        let release = n.start_beat + n.dur_beats;
+        releases.push(release);
+        if opts.sustain {
+            let sequence = if file.format == 2 { n.track } else { 0 };
+            if let Some(intervals) = file.pedals.get(&(sequence, n.channel)) {
+                let tick = (release * file.division as f64).round() as i64;
+                let i = intervals.partition_point(|&(_, end)| end <= tick);
+                if let Some(&(start, end)) = intervals.get(i) {
+                    if start <= tick {
+                        n.dur_beats = end as f64 / file.division as f64 - n.start_beat;
+                    }
+                }
             }
         }
         source_pitch.push(n.pitch);
@@ -851,13 +866,37 @@ pub fn convert_midi_to_jianpu(
         folded_notes,
         merged_notes: 0,
         shortened_notes: 0,
+        shortened_pedal_tails: 0,
         lengthened_notes: 0,
         filtered_notes,
         chord_count: 0,
         total_beats: 0.,
         warnings,
     };
-    let attacks = quantize(&kept, &source_pitch, grid, opts.mode, &mut result);
+    if folded_notes > 0 && opts.mode != ConvertMode::Melody {
+        let moved = resolve_octaves(&mut kept, &source_pitch, &releases, shift, grid, opts.mode);
+        if moved > 0 {
+            result.warnings.push(format!(
+                "为避免同键冲突，已将 {moved} 个越界音分配到其他八度"
+            ));
+        }
+    }
+    let attacks = quantize(
+        &kept,
+        &source_pitch,
+        &releases,
+        grid,
+        opts.mode,
+        &mut result,
+    );
+    if result.shortened_pedal_tails > 0 {
+        result.warnings.push(format!(
+            "缩短的 {} 个音中，{} 个仅缩短踏板余音，{} 个短于原按键时长（按量化网格统计）",
+            result.shortened_notes,
+            result.shortened_pedal_tails,
+            result.shortened_notes - result.shortened_pedal_tails
+        ));
+    }
     let (music, triplets) = render(&attacks, opts, &tempos, &meters, &keys, &mut result)?;
     let header = format!(
         "# {}\n# MIDI 导入 · 输出{}/{}音符 · 移调{:+}半音\n{}\n",
@@ -911,24 +950,104 @@ pub fn convert_midi_to_jianpu(
     }
     Ok(result)
 }
-/// 自动整八度偏移：在 -2..=2 个八度内选使最多音符落入 48..=83 的方案。
+/// 覆盖 MIDI 0..127。优先让最多原音进键盘，其次减少极端折叠和整体移调。
 fn auto_shift(notes: &[MidiNoteEvent]) -> i32 {
-    let mut best: Option<((i32, i32, i32), i32)> = None; // ((-inside, abs(s), -s), s)
-    for step in -2..=2 {
-        let s = step * 12;
-        let inside = notes
-            .iter()
-            .filter(|n| {
-                let p = n.pitch as i32 + s;
-                (RANGE_LOW..=RANGE_HIGH).contains(&p)
-            })
-            .count();
-        let score = (-(inside as i32), s.abs(), -s);
-        if best.is_none() || score < best.unwrap().0 {
-            best = Some((score, s));
+    let mut histogram = [0usize; 128];
+    for n in notes {
+        histogram[n.pitch as usize] += 1;
+    }
+    (-5..=6)
+        .map(|oct| oct * 12_i32)
+        .min_by_key(|&shift| {
+            let mut outside = 0;
+            let mut distance = 0;
+            for (i, &count) in histogram.iter().enumerate() {
+                let p = i as i32 + shift;
+                let d = p.abs_diff(p.clamp(RANGE_LOW, RANGE_HIGH)) as usize;
+                if d > 0 {
+                    outside += count;
+                    distance += count * d.div_ceil(12);
+                }
+            }
+            (outside, distance, shift.abs(), -shift)
+        })
+        .unwrap()
+}
+
+fn snap_tick(beat: f64, grid: u32) -> i64 {
+    (beat * grid as f64).round_ties_even() as i64 * (16 / grid as i64)
+}
+
+/// 仅重排越界音。先为原位音预留键位，再在同音级的三个八度间选择。
+/// 同时同音的重复轨仍合并，原声部的同音重奏仍优先重用原键。
+/// 用实际松键时间判定占用，避免切换踏板选项导致旋律跳到另一个八度。
+fn resolve_octaves(
+    notes: &mut [MidiNoteEvent],
+    original: &[u8],
+    releases: &[f64],
+    shift: i32,
+    grid: u32,
+    mode: ConvertMode,
+) -> usize {
+    let mut natural: [Vec<i64>; 128] = std::array::from_fn(|_| Vec::new());
+    let mut order: Vec<_> = (0..notes.len()).collect();
+    let folded = |i: usize| !(RANGE_LOW..=RANGE_HIGH).contains(&(original[i] as i32 + shift));
+    order.sort_by_key(|&i| (snap_tick(notes[i].start_beat, grid), folded(i), original[i]));
+    for &i in &order {
+        if !folded(i) {
+            natural[notes[i].pitch as usize].push(snap_tick(notes[i].start_beat, grid));
         }
     }
-    best.unwrap().1
+    let mut occupied = [(-1_i64, 0_i64, 0_u8); 128];
+    let mut moved = 0;
+    let mut last = None;
+    for i in order {
+        let n = &mut notes[i];
+        let at = snap_tick(n.start_beat, grid);
+        let release = snap_tick(releases[i], grid).max(at + 16 / grid as i64);
+        let src = original[i];
+        let nearest = n.pitch as usize;
+        let key = match last {
+            Some((start, pitch, k)) if (start, pitch) == (at, src) => k,
+            _ if !folded(i) => nearest,
+            _ => {
+                let low = RANGE_LOW as usize + nearest % 12;
+                [low, low + 12, low + 24]
+                    .into_iter()
+                    .min_by_key(|&k| {
+                        let (start, off, owner) = occupied[k];
+                        let future = &natural[k];
+                        let next = future
+                            .get(future.partition_point(|&t| t <= at))
+                            .copied()
+                            .unwrap_or(i64::MAX);
+                        // 同一时刻优先分开起音，再减少实际按键冲突，最后选择最近的八度。
+                        let overlap = if mode == ConvertMode::Polyphonic {
+                            (if owner != src { (off - at).max(0) } else { 0 })
+                                + (release - next).max(0)
+                        } else {
+                            0
+                        };
+                        (start == at, overlap, k.abs_diff(nearest))
+                    })
+                    .unwrap()
+            }
+        };
+        let (start, off, _) = occupied[key];
+        occupied[key] = (
+            at,
+            if start == at {
+                off.max(release)
+            } else {
+                release
+            },
+            src,
+        );
+        last = Some((at, src, key));
+        n.pitch = key as u8;
+        moved += usize::from(key != nearest);
+    }
+    moved
 }
 
 /// 调号名大小写规范化，返回 `KEY_NAMES` 中的规范名。
@@ -976,13 +1095,13 @@ struct Attack {
 fn quantize(
     notes: &[MidiNoteEvent],
     pitches: &[u8],
+    releases: &[f64],
     grid: u32,
     mode: ConvertMode,
     stats: &mut ConvertResult,
 ) -> Vec<Attack> {
-    let g = grid as f64;
     let step = 16 / grid as i64;
-    let snap = |b: f64| (b * g).round_ties_even() as i64 * step;
+    let snap = |b: f64| snap_tick(b, grid);
     let mut starts = BTreeMap::<i64, Vec<usize>>::new();
     for (i, n) in notes.iter().enumerate() {
         starts.entry(snap(n.start_beat)).or_default().push(i);
@@ -1036,12 +1155,14 @@ fn quantize(
             next[p as usize] = group.at;
         }
     }
-    for n in notes {
+    for (n, &release) in notes.iter().zip(releases) {
         let s = snap(n.start_beat);
         let i = groups.binary_search_by_key(&s, |a| a.at).unwrap();
         if let Some(&end) = groups[i].ends.get(&n.pitch) {
             let d = snap(n.start_beat + n.dur_beats).max(s + step);
             stats.shortened_notes += usize::from(end < d);
+            stats.shortened_pedal_tails +=
+                usize::from(end < d && end >= snap(release).max(s + step));
             stats.lengthened_notes += usize::from(end > d);
         }
     }
@@ -1596,10 +1717,14 @@ mod tests {
     }
 
     fn recorded(body: &[u8]) -> ParsedMidiFile {
+        parse_midi_bytes(&recorded_bytes(body)).unwrap()
+    }
+
+    fn recorded_bytes(body: &[u8]) -> Vec<u8> {
         let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
         bytes.extend((body.len() as u32).to_be_bytes());
         bytes.extend(body);
-        parse_midi_bytes(&bytes).unwrap()
+        bytes
     }
 
     fn round_trip(
@@ -1660,6 +1785,44 @@ mod tests {
         );
         assert_eq!(p.notes[0].time, 500);
     }
+    #[test]
+    fn pedal_tail_shortening_is_separate_from_key_duration_loss() {
+        let mut f = fixture(&[(0., 60, 0.5), (1., 60, 2.), (2., 60, 1.)]);
+        f.pedals.insert((0, 0), vec![(0, 1920)]);
+        let (r, p) = round_trip(
+            &f,
+            &ConvertOptions {
+                mode: ConvertMode::Polyphonic,
+                sustain: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!((r.shortened_notes, r.shortened_pedal_tails), (2, 1));
+        assert_eq!(p.notes[0].time, 500);
+    }
+    #[test]
+    fn sustain_from_controller_track_only_applies_to_shared_channels() {
+        let mut bytes = recorded_bytes(b"\0\xb0\x40\x7f\x87\x40\xb0\x40\0\0\xff\x2f\0");
+        bytes[11] = 2;
+        let notes = recorded_bytes(
+            b"\0\x90\x3c\x40\0\x91\x40\x40\x83\x60\x80\x3c\0\0\x81\x40\0\0\xff\x2f\0",
+        );
+        bytes.extend_from_slice(&notes[14..]);
+        for (format, expected) in [(1, 1000), (2, 500)] {
+            bytes[9] = format;
+            let file = parse_midi_bytes(&bytes).unwrap();
+            let (_, p) = round_trip(
+                &file,
+                &ConvertOptions {
+                    track_select: TrackSelect::Track(1),
+                    mode: ConvertMode::Polyphonic,
+                    sustain: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!((p.notes[0].time, p.notes[1].time), (expected, 500));
+        }
+    }
     fn fixture(ns: &[(f64, u8, f64)]) -> ParsedMidiFile {
         let mut f = recorded(b"\0\x90\x3c\x40\x83\x60\x80\x3c\0\0\xff\x2f\0");
         f.tracks[0] = ns
@@ -1703,6 +1866,64 @@ mod tests {
         assert_eq!((r.shortened_notes, r.lengthened_notes), (1, 1));
         let (r, p) = round_trip(&fixture(&[(0., 60, 4.), (1., 60, 0.5)]), &opts);
         assert_eq!((r.shortened_notes, p.notes[0].time), (1, 500));
+    }
+    #[test]
+    fn pedal_does_not_change_octaves_of_folded_notes() {
+        let mut f = fixture(&[(0., 48, 0.5), (1., 36, 1.)]);
+        f.pedals.insert((0, 0), vec![(0, 1920)]);
+        for sustain in [true, false] {
+            let (_, p) = round_trip(
+                &f,
+                &ConvertOptions {
+                    transpose: Some(0),
+                    mode: ConvertMode::Polyphonic,
+                    sustain,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(p.notes[1].note, idv_key(48));
+        }
+    }
+
+    #[test]
+    fn octave_assignment_reserves_natural_notes_and_keeps_unisons() {
+        let opts = ConvertOptions {
+            transpose: Some(0),
+            mode: ConvertMode::Polyphonic,
+            ..Default::default()
+        };
+        let f = fixture(&[
+            (0., 36, 2.),
+            (0., 48, 2.),
+            (0., 48, 1.),
+            (1., 60, 1.),
+            (0., 96, 1.),
+        ]);
+        let (r, p) = round_trip(&f, &opts);
+        assert_eq!((r.kept_notes, r.merged_notes, r.folded_notes), (4, 1, 2));
+        assert_eq!(p.notes[0].note, idv_key(48));
+        assert_eq!(p.notes[0].time, 1000);
+        assert_eq!(p.notes[2].note, idv_key(72));
+        let f = fixture(&[(0., 37, 2.), (1., 49, 1.)]);
+        let (r, p) = round_trip(&f, &opts);
+        assert_eq!(r.shortened_notes, 0);
+        assert_eq!(
+            (p.notes[0].note, p.notes[1].note),
+            (idv_key(61), idv_key(49))
+        );
+        let f = fixture(&[(0., 36, 1.), (0., 48, 1.), (0., 60, 1.), (0., 72, 1.)]);
+        let (r, _) = round_trip(&f, &opts);
+        assert_eq!((r.kept_notes, r.merged_notes), (3, 1));
+        for pitch in [0, 127] {
+            let (r, _) = round_trip(
+                &fixture(&[(0., pitch, 1.)]),
+                &ConvertOptions {
+                    fold: false,
+                    ..Default::default()
+                },
+            );
+            assert_eq!((r.kept_notes, r.octave_shift % 12), (1, 0));
+        }
     }
     #[test]
     fn long_note_triplet_and_size_budget() {

@@ -99,7 +99,6 @@ pub struct KeyCues {
     pub fresh: Vec<char>,
     pub next: Vec<char>,
     pub next_at: Option<i64>,
-    pub split_held: bool,
 }
 
 impl KeyCues {
@@ -185,10 +184,7 @@ impl KeyIndex {
         speed: f32,
         options: crate::settings::CueOptions,
     ) -> KeyCues {
-        let mut cues = KeyCues {
-            split_held: options.split_held,
-            ..Default::default()
-        };
+        let mut cues = KeyCues::default();
         for (key, w) in &self.windows {
             let i = w.partition_point(|x| x.0 <= pos);
             if i > 0 && pos < w[i - 1].1 {

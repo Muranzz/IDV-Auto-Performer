@@ -174,10 +174,14 @@ pub(super) fn build_tray() -> Option<TrayRuntime> {
 }
 
 pub(super) fn open_history() {
+    open_bundled_text("changes.md", include_str!("../../assets/changes.md"));
+}
+
+pub(super) fn open_bundled_text(name: &str, content: &str) {
     let dir = std::env::temp_dir().join("idv_assistant");
     let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join("changes.md");
-    if std::fs::write(&file, include_str!("../../assets/changes.md")).is_ok() {
+    let file = dir.join(name);
+    if std::fs::write(&file, content).is_ok() {
         let _ = std::process::Command::new("notepad.exe").arg(&file).spawn();
     }
 }

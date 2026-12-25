@@ -167,6 +167,16 @@ mod tests {
         assert_eq!(opts.key.as_deref(), Some(KEY_NAMES[11]));
         assert_eq!(opts.bpm, Some(95.5));
         assert!(!opts.fold && opts.sustain && !opts.triplets && !opts.skip_drums);
+        let mut form = form;
+        form.full_performance(&file);
+        let opts = form.build_options(&file);
+        assert_eq!(opts.track_select, TrackSelect::All);
+        assert_eq!(opts.mode, ConvertMode::Polyphonic);
+        assert!(opts.fold && opts.sustain && opts.triplets && opts.skip_drums);
+        assert_eq!(
+            (opts.grid, opts.key, opts.transpose, opts.bpm, opts.channel),
+            (16, None, None, None, None)
+        );
     }
 
     #[test]
@@ -243,6 +253,32 @@ impl MidiImportForm {
             grid_idx: usize::from(d.grid == 8),
             ..Default::default()
         }
+    }
+
+    fn full_performance(&mut self, file: &ParsedMidiFile) {
+        // 格式 2 的各轨是独立序列。保留单独选中的轨道。
+        if file.format != 2 {
+            self.track_choice = 1;
+        } else if self.track_choice == 1 {
+            self.track_choice = 0;
+        }
+        self.mode_idx = 2;
+        let melodic = match self
+            .track_choice
+            .checked_sub(2)
+            .and_then(|i| file.track_infos.get(i))
+        {
+            Some(track) => file.tracks[track.index].iter().any(|n| n.channel != 9),
+            None => file.tracks.iter().flatten().any(|n| n.channel != 9),
+        };
+        self.channel = if melodic { 1 } else { 0 };
+        self.sustain = true;
+        self.triplets = true;
+        self.fold = true;
+        self.grid_idx = 0;
+        self.transpose_choice = 0;
+        self.key_choice = 0;
+        self.bpm_text.clear();
     }
 
     fn build_options(&self, file: &ParsedMidiFile) -> ConvertOptions {
@@ -573,7 +609,7 @@ impl AssistantApp {
                         &file_label,
                         FontId::new(12.0, prop.clone()),
                         t.text,
-                        pick_rect.left() - 10.0 - (l + 68.0),
+                        pick_rect.left() - 116.0 - (l + 68.0),
                     );
                     p.galley(
                         egui::pos2(l + 68.0, y + 15.0 - fg_g.size().y / 2.0),
@@ -599,6 +635,29 @@ impl AssistantApp {
                 }
 
                 if let Some(file) = form.parsed.clone() {
+                    let preset_rect =
+                        Rect::from_min_size(egui::pos2(rr - 214., y - 40.), egui::vec2(96., 30.));
+                    let preset = draw_button(
+                        ui,
+                        egui::Id::new("midi_full_performance"),
+                        preset_rect,
+                        "完整演奏",
+                        None,
+                        t_teal_outline(&t),
+                        true,
+                        12.,
+                        8.,
+                    );
+                    if preset
+                        .on_hover_text(concat!(
+                            "混合伴奏和旋律，跳过鼓轨，保留各音时长和延音踏板。格式 2 单独选轨。\n",
+                            "自动调号、移调和八度折叠，跟随原速，按 1/16 拍量化并识别三连音。"
+                        ))
+                        .clicked()
+                    {
+                        form.full_performance(&file);
+                        changed = true;
+                    }
                     let tools_rect = Rect::from_min_size(egui::pos2(l, y), egui::vec2(cw, 36.));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(tools_rect), |ui| {
                         ui.visuals_mut().override_text_color = Some(t.body);

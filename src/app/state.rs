@@ -78,7 +78,7 @@ impl SetupForm {
                 ini.get("ui", "followTextMode").unwrap_or("staff"),
             )
             .index(),
-            stack_chords: ini.get_bool("ui", "stackChords", false),
+            stack_chords: ini.get_bool("ui", "stackChords", true),
         }
     }
     pub(super) fn write(&self, ini: &mut IniFile) {
@@ -460,7 +460,7 @@ pub struct AssistantApp {
     pub(super) setup_error: Option<String>,
     /// Score card tab: true = card-based jianpu preview, false = raw text view.
     pub(super) score_follow_view: bool,
-    /// Display mode of the follow score grid (五线谱 / 按键映射 / 乐谱样式).
+    /// Display mode of the follow score grid (五线谱 / 简谱).
     pub(super) follow_text_mode: crate::score_view::FollowTextMode,
     /// Transient click-press flash on the 36-key drawer (midi, click instant).
     pub(super) key_click_flash: Option<(u8, std::time::Instant)>,
@@ -470,7 +470,7 @@ pub struct AssistantApp {
     pub(super) stack_chords: bool,
     /// 当前跟谱模式下按实际可用宽度排版的卡片。
     pub(super) follow_grid: Option<follow_grid::FollowGrid>,
-    pub(super) previews: [Option<(u32, Arc<crate::score_view::ScorePreview>)>; 3],
+    pub(super) previews: [Option<(u32, bool, Arc<crate::score_view::ScorePreview>)>; 2],
     pub(super) keys: practice::KeyIndex,
     pub(super) cursor_selected: bool,
     pub(super) follow_last_mi: Option<usize>,
@@ -638,8 +638,8 @@ mod setup_tests {
         let mut ini=IniFile::parse("[library]\npinned=keep.dms\nlast=first.dms\nseeded=1\n[update]\nlast=20261220\n[extra]\ncustom=42");
         let mut form = SetupForm::load(&ini);
         form.ui_theme = UiTheme::WarmPaper;
-        form.stack_chords = true;
-        form.follow_text_mode = 2;
+        form.stack_chords = false;
+        form.follow_text_mode = 1;
         form.default_show_keys = false;
         let c = &mut form.config;
         c.global_mode = true;
@@ -654,7 +654,6 @@ mod setup_tests {
         c.update_proxy = "https://proxy.example.org/".into();
         c.cues = crate::settings::CueOptions {
             predict: true,
-            position: 2,
             lead_ms: 500,
             split_held: true,
             attack_ms: 250,
@@ -716,7 +715,7 @@ mod setup_tests {
             "[ui]\ntheme=light\nfollowTextMode=key\nshowKeysDefault=0\n[update]\ninst=44",
         ));
         assert_eq!(old.ui_theme, UiTheme::WarmPaper);
-        assert_eq!(old.follow_text_mode, 1);
+        assert_eq!(old.follow_text_mode, 0);
         assert!(!old.default_show_keys);
         assert_eq!(old.config.instrument, 44);
         assert_eq!(old.config.cues, Default::default());

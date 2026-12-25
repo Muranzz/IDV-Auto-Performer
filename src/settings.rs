@@ -151,7 +151,6 @@ pub const ATTACK_TIMES: [i32; 4] = [100, 160, 250, 400];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CueOptions {
     pub predict: bool,
-    pub position: usize,
     pub lead_ms: i32,
     pub split_held: bool,
     pub attack_ms: i32,
@@ -161,7 +160,6 @@ impl Default for CueOptions {
     fn default() -> Self {
         Self {
             predict: false,
-            position: 0,
             lead_ms: 0,
             split_held: false,
             attack_ms: 160,
@@ -336,7 +334,6 @@ impl Settings {
             ("update", "log", self.log_level),
             ("update", "inst", self.instrument),
             ("update", "mirror", self.mirror),
-            ("ui", "predictionPosition", c.position as i32),
             ("ui", "predictionLeadMs", c.lead_ms),
             ("ui", "attackMs", c.attack_ms),
             ("practice", "speedIndex", v.speed_index as i32),
@@ -360,7 +357,6 @@ impl Settings {
         Settings {
             cues: CueOptions {
                 predict: ini.get_bool("ui", "predictKeys", cues.predict),
-                position: ini.choice("ui", "predictionPosition", 2, 0),
                 lead_ms: ini.preset("ui", "predictionLeadMs", &LEAD_TIMES, 0),
                 split_held: ini.get_bool("ui", "distinguishHeld", cues.split_held),
                 attack_ms: ini.preset("ui", "attackMs", &ATTACK_TIMES, 160),
