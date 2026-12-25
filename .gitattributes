@@ -1,0 +1,5 @@
+# 保持生成谱面的换行与转换工具一致。
+assets/builtin_sheets/*.txt text eol=lf
+assets/builtin_sheets/*.dms text eol=lf
+*.mid binary
+*.midi binary

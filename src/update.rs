@@ -27,6 +27,77 @@ const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Muranzz/IDV-Auto-Performer/releases/latest";
 
+/// Gitee mirror repository release API (domestic source option).
+pub const GITEE_LATEST_RELEASE_API: &str =
+    "https://gitee.com/api/v5/repos/muranzz/IDV-Auto-Performer/releases/latest";
+
+/// Update source / route mode stored in `setting.ini` `[update] mirror`.
+pub const MIRROR_AUTO: i32 = 0;
+pub const MIRROR_GITHUB: i32 = 1;
+pub const MIRROR_GITEE: i32 = 2;
+pub const MIRROR_PROXY_BASE: i32 = 10;
+
+/// Selectable options `(mode_id, label, short_host_hint)` shared by UI & updater.
+pub const MIRROR_OPTIONS: [(i32, &str, &str); 8] = [
+    (MIRROR_AUTO, "自动（依次尝试可用线路）", "自动回退"),
+    (MIRROR_GITHUB, "GitHub 官方直连", "github.com"),
+    (MIRROR_GITEE, "Gitee 国内镜像", "gitee.com"),
+    (MIRROR_PROXY_BASE, "代理镜像 · gh-proxy.com", "gh-proxy.com"),
+    (
+        MIRROR_PROXY_BASE + 1,
+        "代理镜像 · gh-proxy.org",
+        "gh-proxy.org",
+    ),
+    (
+        MIRROR_PROXY_BASE + 2,
+        "代理镜像 · ghproxy.imciel.com",
+        "imciel.com",
+    ),
+    (MIRROR_PROXY_BASE + 3, "代理镜像 · fastgit.cc", "fastgit.cc"),
+    (
+        MIRROR_PROXY_BASE + 4,
+        "代理镜像 · xsadwsd.kdns.fr",
+        "kdns.fr",
+    ),
+];
+
+/// Clamp an arbitrary ini/UI value to a supported mirror mode.
+pub fn normalize_mirror(v: i32) -> i32 {
+    if MIRROR_OPTIONS.iter().any(|(id, _, _)| *id == v) {
+        v
+    } else {
+        MIRROR_AUTO
+    }
+}
+
+pub fn mirror_label(v: i32) -> &'static str {
+    let v = normalize_mirror(v);
+    MIRROR_OPTIONS
+        .iter()
+        .find(|(id, _, _)| *id == v)
+        .map(|(_, l, _)| *l)
+        .unwrap_or("自动（依次尝试可用线路）")
+}
+
+pub fn mirror_host_hint(v: i32) -> &'static str {
+    let v = normalize_mirror(v);
+    MIRROR_OPTIONS
+        .iter()
+        .find(|(id, _, _)| *id == v)
+        .map(|(_, _, h)| *h)
+        .unwrap_or("自动回退")
+}
+
+/// Short description of how the selected mirror routes update requests.
+pub fn mirror_route_hint(v: i32) -> &'static str {
+    match normalize_mirror(v) {
+        MIRROR_GITHUB => "固定使用 GitHub Releases 直连检查与下载更新包",
+        MIRROR_GITEE => "固定从 Gitee 发行版镜像检查并直连下载更新包",
+        MIRROR_AUTO => "按「GitHub 直连 → 内置代理镜像」顺序自动回退下载",
+        _ => "固定通过所选代理镜像下载更新包，并校验 SHA-256",
+    }
+}
+
 /// Community GitHub download mirrors. They are tried in order after a direct
 /// download fails, so a throttled or blocked GitHub connection can still
 /// fetch the release archive. A `[update] proxy=...` entry in `setting.ini`
@@ -53,6 +124,15 @@ pub enum UpdateSource {
         sha256: Option<String>,
         sha256_url: Option<String>,
         proxies: Vec<String>,
+    },
+    /// GitHub Release pinned to a single chosen proxy prefix. The archive is
+    /// fetched exclusively via `<proxy><zip_url>`; the `.sha256` sidecar (when
+    /// the API digest is absent) is fetched via `<proxy><sha256_url>` as well.
+    ProxiedGitHub {
+        zip_url: String,
+        proxy: String,
+        sha256: Option<String>,
+        sha256_url: Option<String>,
     },
 }
 
@@ -312,13 +392,25 @@ pub fn check_in_background(settings: Settings, ini_path: PathBuf, tx: Sender<Upd
         }
         crate::logging::write("正在检查更新", 0);
 
-        // A manually configured feed takes precedence over GitHub Releases.
-        let feeds = parse_feeds(&settings.update_feed);
+        // A manually configured feed takes precedence in Auto mode over the
+        // default GitHub Releases route. Explicit non-Auto mirror choices win.
+        let mirror = normalize_mirror(settings.mirror);
+        let feeds = if mirror == MIRROR_AUTO {
+            parse_feeds(&settings.update_feed)
+        } else {
+            Vec::new()
+        };
         if !feeds.is_empty() {
             check_feeds(&feeds, &ini_path, &tx);
             return;
         }
-        check_github_release(&settings, &ini_path, &tx);
+        match mirror {
+            MIRROR_GITEE => check_gitee_release(&ini_path, &tx),
+            MIRROR_PROXY_BASE.. if mirror >= MIRROR_PROXY_BASE => {
+                check_proxy_release(mirror, &ini_path, &tx)
+            }
+            _ => check_github_release(&settings, &ini_path, &tx),
+        }
     });
 }
 
@@ -380,7 +472,10 @@ fn check_github_release(settings: &Settings, ini_path: &Path, tx: &Sender<Update
         let _ = tx.send(UpdateEvent::UpToDate);
         return;
     }
-    let proxies: Vec<String> = if settings.update_proxy.trim().is_empty() {
+    let proxies: Vec<String> = if normalize_mirror(settings.mirror) == MIRROR_GITHUB {
+        // Pinned GitHub direct: never fall back to proxy routes.
+        Vec::new()
+    } else if settings.update_proxy.trim().is_empty() {
         DEFAULT_GITHUB_PROXIES
             .iter()
             .map(|s| s.to_string())
@@ -399,6 +494,108 @@ fn check_github_release(settings: &Settings, ini_path: &Path, tx: &Sender<Update
     });
 }
 
+fn check_gitee_release(ini_path: &Path, tx: &Sender<UpdateEvent>) {
+    crate::logging::write("正在从 Gitee 镜像检查更新", 0);
+    let body = match win::http_get(GITEE_LATEST_RELEASE_API, 15_000) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.contains("404") {
+                crate::logging::write("Gitee 镜像尚未发布 Release，跳过更新检查", 0);
+                mark_checked(ini_path);
+                let _ = tx.send(UpdateEvent::UpToDate);
+            } else {
+                crate::logging::write(&format!("Gitee 镜像请求失败：{e}"), 1);
+                let _ = tx.send(UpdateEvent::Failed);
+            }
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    // Gitee API v5 shares tag_name / assets[].name / browser_download_url.
+    let Some(release) = parse_github_release(&text) else {
+        crate::logging::write("Gitee 发行信息无法解析或缺少更新包附件", 1);
+        let _ = tx.send(UpdateEvent::Failed);
+        return;
+    };
+    crate::logging::write(&format!("Gitee 镜像最新版本={}", release.version), 1);
+    if !is_newer(&release.version, meta::VERSION) {
+        mark_checked(ini_path);
+        let _ = tx.send(UpdateEvent::UpToDate);
+        return;
+    }
+    let _ = tx.send(UpdateEvent::Available {
+        version: release.version,
+        source: UpdateSource::GitHub {
+            zip_url: release.zip.url,
+            sha256: release.zip.sha256,
+            sha256_url: release.sha256_asset_url,
+            // Gitee URLs are fetched directly, never via GitHub proxies.
+            proxies: Vec::new(),
+        },
+    });
+}
+
+fn check_proxy_release(mirror: i32, ini_path: &Path, tx: &Sender<UpdateEvent>) {
+    let idx = (mirror - MIRROR_PROXY_BASE) as usize;
+    if idx >= DEFAULT_GITHUB_PROXIES.len() {
+        crate::logging::write(&format!("未知代理镜像编号 {mirror}"), 1);
+        let _ = tx.send(UpdateEvent::Failed);
+        return;
+    }
+    let proxy = DEFAULT_GITHUB_PROXIES[idx];
+    let proxied_api = format!("{proxy}{GITHUB_LATEST_RELEASE_API}");
+    crate::logging::write(&format!("正在通过指定代理镜像检查更新：{proxy}"), 0);
+    let body = match win::http_get(&proxied_api, 12_000) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            crate::logging::write(
+                &format!("代理 API 请求失败（{e}），尝试直连 GitHub API 获取版本元数据"),
+                1,
+            );
+            match win::http_get(GITHUB_LATEST_RELEASE_API, 15_000) {
+                Ok(b) => Some(b),
+                Err(e2) => {
+                    if e2.contains("404") {
+                        mark_checked(ini_path);
+                        let _ = tx.send(UpdateEvent::UpToDate);
+                    } else {
+                        crate::logging::write(&format!("GitHub API 请求失败：{e2}"), 1);
+                        let _ = tx.send(UpdateEvent::Failed);
+                    }
+                    None
+                }
+            }
+        }
+    };
+    let Some(body) = body else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&body);
+    let Some(release) = parse_github_release(&text) else {
+        crate::logging::write("GitHub Releases 响应无法解析或缺少更新包附件", 1);
+        let _ = tx.send(UpdateEvent::Failed);
+        return;
+    };
+    crate::logging::write(
+        &format!("指定代理镜像检查完成，最新版本={}", release.version),
+        1,
+    );
+    if !is_newer(&release.version, meta::VERSION) {
+        mark_checked(ini_path);
+        let _ = tx.send(UpdateEvent::UpToDate);
+        return;
+    }
+    let _ = tx.send(UpdateEvent::Available {
+        version: release.version,
+        source: UpdateSource::ProxiedGitHub {
+            zip_url: release.zip.url,
+            proxy: proxy.to_string(),
+            sha256: release.zip.sha256,
+            sha256_url: release.sha256_asset_url,
+        },
+    });
+}
+
 /// Candidate URLs for the update archive: a direct URL first, then proxies.
 fn download_routes(source: &UpdateSource) -> Vec<String> {
     match source {
@@ -408,6 +605,9 @@ fn download_routes(source: &UpdateSource) -> Vec<String> {
         UpdateSource::GitHub {
             zip_url, proxies, ..
         } => proxy_routes_for(zip_url, proxies),
+        UpdateSource::ProxiedGitHub { zip_url, proxy, .. } => {
+            vec![format!("{proxy}{zip_url}")]
+        }
     }
 }
 
@@ -419,6 +619,27 @@ fn resolve_expected_sha256(source: &UpdateSource) -> Result<String, String> {
     let checksum_routes: Vec<String> = match source {
         UpdateSource::Feed { base_url } => {
             vec![format!("{base_url}{}", meta::CHECKSUM_FILENAME)]
+        }
+        UpdateSource::ProxiedGitHub {
+            sha256,
+            sha256_url,
+            proxy,
+            ..
+        } => {
+            if let Some(hash) = sha256 {
+                if is_sha256_hex(hash) {
+                    return Ok(hash.clone());
+                }
+            }
+            match sha256_url {
+                Some(url) => vec![format!("{proxy}{url}")],
+                None => {
+                    return Err(
+                        "所选代理线路的 GitHub Release 缺少校验值（digest 与 .sha256 附件）"
+                            .to_string(),
+                    );
+                }
+            }
         }
         UpdateSource::GitHub {
             sha256,
@@ -463,8 +684,23 @@ fn resolve_expected_sha256(source: &UpdateSource) -> Result<String, String> {
 fn route_label(index: usize, source: &UpdateSource) -> String {
     if index == 0 {
         return match source {
-            UpdateSource::GitHub { .. } => "GitHub 直连".to_string(),
+            UpdateSource::GitHub { zip_url, .. } => {
+                if zip_url.contains("gitee.com/") {
+                    "Gitee 镜像".to_string()
+                } else {
+                    "GitHub 直连".to_string()
+                }
+            }
             UpdateSource::Feed { .. } => "更新源".to_string(),
+            UpdateSource::ProxiedGitHub { proxy, .. } => {
+                let host = proxy
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or(proxy.as_str());
+                format!("指定代理 {host}")
+            }
         };
     }
     format!("代理线路 {index}")
@@ -767,5 +1003,94 @@ mod tests {
         assert_eq!(rel.version, "1.0.0");
         assert_eq!(rel.zip.sha256, None);
         assert_eq!(rel.sha256_asset_url, None);
+    }
+    #[test]
+    fn mirror_options_and_normalization() {
+        assert_eq!(MIRROR_OPTIONS.len(), 8);
+        assert_eq!(normalize_mirror(0), MIRROR_AUTO);
+        assert_eq!(normalize_mirror(2), MIRROR_GITEE);
+        assert_eq!(normalize_mirror(14), MIRROR_PROXY_BASE + 4);
+        assert_eq!(normalize_mirror(-3), MIRROR_AUTO);
+        assert_eq!(normalize_mirror(999), MIRROR_AUTO);
+        assert_eq!(mirror_label(1), "GitHub 官方直连");
+        assert_eq!(mirror_host_hint(11), "gh-proxy.org");
+        assert!(mirror_route_hint(0).contains("自动回退"));
+    }
+
+    #[test]
+    fn pinned_mirror_download_routes() {
+        let zip = "https://github.com/o/r/releases/download/v1/a.zip";
+        let auto_src = UpdateSource::GitHub {
+            zip_url: zip.to_string(),
+            sha256: None,
+            sha256_url: None,
+            proxies: DEFAULT_GITHUB_PROXIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let auto_routes = download_routes(&auto_src);
+        assert_eq!(auto_routes.len(), 6);
+        assert_eq!(auto_routes[0], zip);
+
+        let gh_direct = UpdateSource::GitHub {
+            zip_url: zip.to_string(),
+            sha256: None,
+            sha256_url: None,
+            proxies: Vec::new(),
+        };
+        assert_eq!(download_routes(&gh_direct), vec![zip.to_string()]);
+
+        let pinned = UpdateSource::ProxiedGitHub {
+            zip_url: zip.to_string(),
+            proxy: "https://gh-proxy.org/".to_string(),
+            sha256: None,
+            sha256_url: Some(
+                "https://github.com/o/r/releases/download/v1/a.zip.sha256".to_string(),
+            ),
+        };
+        assert_eq!(
+            download_routes(&pinned),
+            vec![
+                "https://gh-proxy.org/https://github.com/o/r/releases/download/v1/a.zip"
+                    .to_string()
+            ]
+        );
+        assert_eq!(route_label(0, &pinned), "指定代理 gh-proxy.org");
+
+        let gitee_zip = "https://gitee.com/muranzz/IDV-Auto-Performer/releases/download/v1/a.zip";
+        let gitee_src = UpdateSource::GitHub {
+            zip_url: gitee_zip.to_string(),
+            sha256: None,
+            sha256_url: None,
+            proxies: Vec::new(),
+        };
+        assert_eq!(download_routes(&gitee_src), vec![gitee_zip.to_string()]);
+        assert_eq!(route_label(0, &gitee_src), "Gitee 镜像");
+    }
+
+    #[test]
+    fn gitee_release_json_parses_and_falls_back_to_sidecar() {
+        let json = r#"{
+          "tag_name": "v1.0.0",
+          "assets": [
+            {
+              "name": "IdentityVAutoPerformer.zip",
+              "browser_download_url": "https://gitee.com/muranzz/IDV-Auto-Performer/releases/download/v1.0.0/IdentityVAutoPerformer.zip"
+            },
+            {
+              "name": "IdentityVAutoPerformer.zip.sha256",
+              "browser_download_url": "https://gitee.com/muranzz/IDV-Auto-Performer/releases/download/v1.0.0/IdentityVAutoPerformer.zip.sha256"
+            }
+          ]
+        }"#;
+        let rel = parse_github_release(json).expect("gitee release json");
+        assert_eq!(rel.version, "1.0.0");
+        assert_eq!(rel.zip.sha256, None);
+        assert!(rel
+            .sha256_asset_url
+            .as_deref()
+            .unwrap_or("")
+            .contains("gitee.com/"));
     }
 }

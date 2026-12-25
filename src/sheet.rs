@@ -88,7 +88,7 @@ pub fn midi_note_byte(note_tune: i32) -> Option<u8> {
 
 /// Offset table from scale degree to semitones. Index 0 mirrors the original
 /// quirk (`baseOffset[0]` is out of range and evaluates to 0 in AHK).
-const BASE_OFFSET: [i32; 8] = [0, 0, 2, 4, 5, 7, 9, 11];
+pub(crate) const BASE_OFFSET: [i32; 8] = [0, 0, 2, 4, 5, 7, 9, 11];
 
 const NOTE_DATA_AHK: &str = include_str!("../assets/data/midi_data.ahk");
 
@@ -144,11 +144,40 @@ fn ahk_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
+/// Whether a GM program index (`0..=127`, matching the `"001."`..`"128."` label
+/// prefix) is a real musical instrument preset rather than a non-musical sound
+/// effect / noise texture. Indices are never compacted so MIDI Program Change
+/// numbers and persisted `inst` values stay unchanged.
+pub fn is_musical_instrument(program_index: usize) -> bool {
+    // GM 121-128 Sound Effects group: 吉他滑弦杂音, 呼吸杂音, 海岸, 鸟鸣,
+    // 电话铃声, 直升机, 拍手, 枪声 (0-based indices 120..=127).
+    if (120..=127).contains(&program_index) {
+        return false;
+    }
+    // Non-melodic synthesizer SFX presets: sweep (96.sweep, idx 95), rain
+    // (97.rain, idx 96), sci-fi (104.sci-fi, idx 103). Musical synth pads
+    // (crystal, atmosphere, brightness, etc.) and melodic synth drums remain.
+    if matches!(program_index, 95 | 96 | 103) {
+        return false;
+    }
+    true
+}
+
+/// Musical preset choices as `(program_index, full_label)` pairs in GM order.
+pub fn selectable_instruments() -> Vec<(usize, String)> {
+    midi_data()
+        .instruments
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| is_musical_instrument(*idx))
+        .map(|(idx, raw)| (idx, raw.clone()))
+        .collect()
+}
 /// Resolve `1=<key>` against NoteData with the original AHK call
 /// `RegExMatch(NoteData, "(\d\d?\d?)\s" key "\s", q)` — note there is no `i`
 /// option, so the comparison is case-sensitive and a key like `c` or `B`
 /// (the last line has no trailing whitespace) simply does not match.
-fn note_base_for_key(key: &str) -> Option<i32> {
+pub(crate) fn note_base_for_key(key: &str) -> Option<i32> {
     if key.is_empty() {
         return None;
     }
@@ -244,8 +273,145 @@ pub struct PlayNote {
     pub note: Option<char>,
 }
 
+/// 播放、按键与两种谱面共享同一次语法解析的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventKind {
+    Single,
+    Chord,
+    MpItem,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScoreNote {
+    pub nt: NoteToken,
+    pub tune: i32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScoreEvent {
+    pub kind: EventKind,
+    pub notes: Vec<ScoreNote>,
+    pub start_ms: f64,
+    pub dur_ms: f64,
+    pub beat_dur: f64,
+    pub start_beat: f64,
+    pub line: usize,
+    pub bar: usize,
+    pub measure: usize,
+    pub tuplet: Option<(usize, usize)>,
+    pub is_rest: bool,
+    pub silent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScoreLine {
+    pub key: Option<String>,
+    pub base: i32,
+    pub meter: Option<(u8, u8)>,
+    pub bars: Vec<String>,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Score {
+    pub lines: Vec<ScoreLine>,
+    pub events: Vec<ScoreEvent>,
+    pub tempos: Vec<(f64, f64, f64)>, // 起始拍、起始毫秒、每拍毫秒
+}
+
+/// 单位为 1/16 拍。按从长到短的顺序选可独立记谱的基本音值。
+pub(crate) const NOTATED_LENGTHS: [i64; 16] =
+    [64, 48, 32, 28, 24, 16, 15, 14, 12, 8, 7, 6, 4, 3, 2, 1];
+
+impl Score {
+    /// 播放事件已建立，此处只拆分谱面。拍号有效时换行和速度指令不结束小节。
+    fn prepare_notation(&mut self) {
+        let mut measure = 0;
+        let mut end = 0.;
+        let mut previous = None::<(usize, usize)>;
+        let events = std::mem::take(&mut self.events);
+        self.events.reserve(events.len());
+        for mut e in events {
+            let line = &self.lines[e.line];
+            let length = line
+                .meter
+                .map_or(f64::INFINITY, |(n, d)| n as f64 * 4. / d as f64);
+            let boundary = previous.map_or(true, |(l, b)| {
+                if l == e.line {
+                    b != e.bar
+                } else {
+                    line.meter.is_none()
+                        || line.meter != self.lines[l].meter
+                        || e.bar > 0
+                        || b + 1 < self.lines[l].bars.len()
+                }
+            });
+            previous = Some((e.line, e.bar));
+            if boundary || e.start_beat >= end - 1e-7 && e.tuplet.map_or(true, |(i, _)| i == 0) {
+                measure += 1;
+                end = e.start_beat + length;
+            }
+            e.measure = measure;
+            // 连音组与琶音沿用原比例。限制单事件扩展量，防止异常长的后缀放大内存。
+            let ticks = e.beat_dur * 16.;
+            if e.tuplet.is_none() && !e.notes[0].nt.arpeggio && (ticks - ticks.round()).abs() < 1e-6
+            {
+                let mut remaining = ticks.round() as i64;
+                for _ in 0..64 {
+                    let available = remaining.min(((end - e.start_beat) * 16.).round() as i64);
+                    let Some(&part) = NOTATED_LENGTHS.iter().find(|&&k| k <= available) else {
+                        break;
+                    };
+                    if part == remaining {
+                        break;
+                    }
+                    let mut first = e.clone();
+                    first.beat_dur = part as f64 / 16.;
+                    first.dur_ms = e.dur_ms * part as f64 / remaining as f64;
+                    e.start_ms += first.dur_ms;
+                    e.dur_ms -= first.dur_ms;
+                    e.start_beat += first.beat_dur;
+                    e.beat_dur -= first.beat_dur;
+                    remaining -= part;
+                    self.events.push(first);
+                    for n in &mut e.notes {
+                        n.nt.tied = !e.is_rest;
+                    }
+                    if e.start_beat >= end - 1e-7 {
+                        measure += 1;
+                        e.measure = measure;
+                        end = e.start_beat + length;
+                    }
+                }
+            }
+            self.events.push(e);
+        }
+    }
+
+    pub fn beat_at(&self, pos: i64) -> f64 {
+        let i = self.tempos.partition_point(|x| x.1 <= pos as f64);
+        let (b, t, ms) = self
+            .tempos
+            .get(i.saturating_sub(1))
+            .copied()
+            .unwrap_or((0., 0., 750.));
+        b + (pos as f64 - t) / ms
+    }
+    pub fn beat_ms(&self, beat: f64) -> i64 {
+        let i = self.tempos.partition_point(|x| x.0 <= beat);
+        let (b, t, ms) = self
+            .tempos
+            .get(i.saturating_sub(1))
+            .copied()
+            .unwrap_or((0., 0., 750.));
+        (t + (beat - b) * ms).round_ties_even() as i64
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSheet {
+    pub(crate) score: Score,
+    pub duration_ms: i64,
     pub timeline: Timeline,
     /// Auto-play events in source order (sort by `delay` before playing).
     pub notes: Vec<PlayNote>,
@@ -302,16 +468,17 @@ pub fn ahk_num(v: f64, digits: usize) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct NoteToken {
-    arpeggio: bool,
-    offs: i32,
-    digit: usize,
-    semitone: Option<i32>,
-    len: String,
+pub(crate) struct NoteToken {
+    pub(crate) arpeggio: bool,
+    pub(crate) tied: bool,
+    pub(crate) offs: i32,
+    pub(crate) digit: usize,
+    pub(crate) semitone: Option<i32>,
+    pub(crate) len: String,
 }
 
 /// Match `^(~)?(-*|\+*)([0-7])(#|b)?((?:/|-|\.)*)\s?$` (case-insensitive).
-fn parse_note_token(tok: &str) -> Option<NoteToken> {
+pub(crate) fn parse_note_token(tok: &str) -> Option<NoteToken> {
     let b = tok.as_bytes();
     if b.is_empty() {
         return None;
@@ -353,6 +520,7 @@ fn parse_note_token(tok: &str) -> Option<NoteToken> {
         scale.len() as i32
     };
     Some(NoteToken {
+        tied: false,
         arpeggio,
         offs,
         digit: (digit_byte - b'0') as usize,
@@ -362,7 +530,7 @@ fn parse_note_token(tok: &str) -> Option<NoteToken> {
 }
 
 /// `extra_length_parser(basetime, src)`
-fn extra_length_parser(beat_time: f64, mut basetime: f64, src: &str) -> f64 {
+pub(crate) fn extra_length_parser(beat_time: f64, mut basetime: f64, src: &str) -> f64 {
     let chars: Vec<char> = src.chars().collect();
     let mut idx = 0usize;
     let mut last_base = beat_time;
@@ -398,7 +566,7 @@ fn extra_length_parser(beat_time: f64, mut basetime: f64, src: &str) -> f64 {
 }
 
 /// Find the `1=<key>` marker and return the key text (empty if not A-G and not b).
-fn find_key_marker(line: &str) -> Option<String> {
+pub(crate) fn find_key_marker(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find("1=")?;
     let rest = &line[idx + 2..];
@@ -428,7 +596,7 @@ fn find_key_marker(line: &str) -> Option<String> {
 }
 
 /// Find `bpm=<digits>` and return the value.
-fn find_bpm(line: &str) -> Option<i32> {
+pub(crate) fn find_bpm(line: &str) -> Option<i32> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find("bpm=")?;
     let rest = &lower[idx + 4..];
@@ -441,7 +609,7 @@ fn find_bpm(line: &str) -> Option<i32> {
 }
 
 /// Find `rollback=<digits>[.<digits>]` and return the value.
-fn find_rollback(line: &str) -> Option<f64> {
+pub(crate) fn find_rollback(line: &str) -> Option<f64> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find("rollback=")?;
     let rest = &lower[idx + 9..];
@@ -479,6 +647,12 @@ pub fn parse_sheet(content: &str, instrument: u8) -> ParsedSheet {
 }
 
 struct Parser {
+    score: Score,
+    marker: Option<String>,
+    meter: Option<(u8, u8)>,
+    bar: usize,
+    beat: f64,
+    duration: f64,
     base: i32,
     beat_time: f64,
     timeline: Timeline,
@@ -491,9 +665,9 @@ struct Parser {
     // per-line state
     chord: bool,
     chord_time: f64,
-    chord_cache: Vec<(i32, f64)>,
+    chord_cache: Vec<(ScoreNote, f64)>,
     multiplet: bool,
-    multiplet_cache: Vec<(i32, f64)>,
+    multiplet_cache: Vec<(ScoreNote, f64)>,
 
     // cross-line state
     arpeggio_start: f64,
@@ -507,6 +681,12 @@ impl Parser {
         let mut timeline = Timeline::new();
         timeline.instrument(instrument);
         Parser {
+            score: Score::default(),
+            marker: None,
+            meter: None,
+            bar: 0,
+            beat: 0.,
+            duration: 0.,
             base: 60,
             beat_time: 750.0f64,
             timeline,
@@ -543,10 +723,12 @@ impl Parser {
         if let Some(key) = find_key_marker(line) {
             if let Some(base) = note_base_for_key(&key) {
                 self.base = base;
+                self.marker = Some(key);
             }
         }
         if let Some(rb) = find_rollback(line) {
             let back = rb * self.beat_time;
+            self.beat = (self.beat - rb).max(0.);
             if back <= self.timeline.offset {
                 self.timeline.delay(-back);
                 self.note_delay -= back;
@@ -556,11 +738,54 @@ impl Parser {
             }
         }
 
+        if let Some((n, d)) = line.strip_prefix("meter=").and_then(|s| s.split_once('/')) {
+            if let (Ok(n), Ok(d)) = (n.parse::<u8>(), d.parse::<u8>()) {
+                if n > 0 && d.is_power_of_two() {
+                    self.meter = Some((n, d));
+                }
+            }
+        }
+        if self
+            .score
+            .tempos
+            .last()
+            .map_or(true, |x| x.2 != self.beat_time && self.beat >= x.0)
+        {
+            self.score
+                .tempos
+                .push((self.beat, self.note_delay, self.beat_time));
+        }
+        self.bar = 0;
+        self.score.lines.push(ScoreLine {
+            key: self.marker.clone(),
+            base: self.base,
+            meter: self.meter,
+            bars: vec![String::new()],
+            explicit: false,
+        });
+        let mut tied = false;
         for tok in line.split([' ', '\t']) {
             if tok.is_empty() {
                 continue;
             }
-            if let Some(t) = parse_note_token(tok) {
+            let row = self.score.lines.last_mut().unwrap();
+            if !self.chord && !self.multiplet && tok.bytes().all(|c| c == b'|') {
+                row.explicit = true;
+                self.bar += 1;
+                row.bars.push(String::new());
+                continue;
+            }
+            let text = &mut row.bars[self.bar];
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(tok);
+            if tok == "&" {
+                tied = true;
+                continue;
+            }
+            if let Some(mut t) = parse_note_token(tok) {
+                t.tied = std::mem::take(&mut tied);
                 self.note_parser(&t);
             }
             // left bracket (searched anywhere in the token)
@@ -582,6 +807,50 @@ impl Parser {
         }
     }
 
+    fn record(
+        &mut self,
+        kind: EventKind,
+        notes: Vec<ScoreNote>,
+        dur: f64,
+        tuplet: Option<(usize, usize)>,
+        arp: bool,
+    ) {
+        if notes.is_empty() {
+            return;
+        }
+        let silent = notes.iter().all(|n| {
+            midi_note_byte(n.tune).is_none()
+                && n.nt.offs == -7
+                && n.nt.digit == 1
+                && n.nt.semitone.is_none()
+        });
+        let is_rest = silent || notes.iter().all(|n| n.nt.digit == 0);
+        let beats = dur / self.beat_time;
+        self.score.events.push(ScoreEvent {
+            kind,
+            notes,
+            start_ms: self.note_delay,
+            dur_ms: dur,
+            beat_dur: beats,
+            line: self.score.lines.len() - 1,
+            bar: self.bar,
+            measure: 0,
+            tuplet,
+            is_rest,
+            silent,
+            start_beat: if arp {
+                (self.beat - beats).max(0.)
+            } else {
+                self.beat
+            },
+        });
+        self.duration = self.duration.max(self.note_delay + dur);
+        if !arp {
+            self.beat += beats;
+        }
+        self.total_beats = self.total_beats.max(self.beat);
+    }
+
     fn note_parser(&mut self, t: &NoteToken) {
         let mut note_time = extra_length_parser(self.beat_time, self.beat_time, &t.len);
         let mut note_tune = self.base + BASE_OFFSET[t.digit] + t.offs * 12;
@@ -591,7 +860,13 @@ impl Parser {
 
         if self.chord {
             if midi_note_byte(note_tune).is_some() {
-                self.chord_cache.push((note_tune, note_time));
+                self.chord_cache.push((
+                    ScoreNote {
+                        nt: t.clone(),
+                        tune: note_tune,
+                    },
+                    note_time,
+                ));
                 if note_time > self.chord_time {
                     self.chord_time = note_time;
                 }
@@ -600,7 +875,13 @@ impl Parser {
             return;
         }
         if self.multiplet {
-            self.multiplet_cache.push((note_tune, note_time));
+            self.multiplet_cache.push((
+                ScoreNote {
+                    nt: t.clone(),
+                    tune: note_tune,
+                },
+                note_time,
+            ));
             self.last_note_time = note_time;
             return;
         }
@@ -622,23 +903,18 @@ impl Parser {
             self.arpeggio_delay = 0.0;
         }
 
-        if let Some(midi_note) = midi_note_byte(note_tune) {
-            self.timeline.note(midi_note, note_time, 50);
-            self.timeline.delay(note_time);
-            self.notes.push(PlayNote {
-                delay: self.note_delay.round_ties_even() as i64,
-                time: note_time.round_ties_even() as i64,
-                note: idv_key(note_tune),
-            });
-            self.count_note(note_tune);
-        } else {
-            // Out-of-range pitch: keep its duration, but never wrap into MIDI.
-            self.timeline.delay(note_time);
-        }
+        self.record(
+            EventKind::Single,
+            vec![ScoreNote {
+                nt: t.clone(),
+                tune: note_tune,
+            }],
+            note_time,
+            None,
+            is_arpeggio,
+        );
+        self.timeline.delay(note_time);
         self.note_delay += note_time;
-        if !is_arpeggio {
-            self.total_beats += note_time / self.beat_time;
-        }
         self.last_note_time = note_time;
     }
 
@@ -657,20 +933,15 @@ impl Parser {
                 self.chord_time = extra_length_parser(self.beat_time, self.chord_time, markers);
             }
             let cache = std::mem::take(&mut self.chord_cache);
-            for (note, _time) in &cache {
-                if let Some(midi_note) = midi_note_byte(*note) {
-                    self.timeline.note(midi_note, self.chord_time, 50);
-                    self.count_note(*note);
-                }
-                self.notes.push(PlayNote {
-                    delay: self.note_delay.round_ties_even() as i64,
-                    time: self.chord_time.round_ties_even() as i64,
-                    note: idv_key(*note),
-                });
-            }
+            self.record(
+                EventKind::Chord,
+                cache.into_iter().map(|(n, _)| n).collect(),
+                self.chord_time,
+                None,
+                false,
+            );
             self.timeline.delay(self.chord_time);
             self.note_delay += self.chord_time;
-            self.total_beats += self.chord_time / self.beat_time;
         }
         if ch == b'}' && self.multiplet {
             self.multiplet = false;
@@ -682,33 +953,68 @@ impl Parser {
             let mlen: f64 = cache.iter().map(|(_, time)| *time).sum();
             if mlen > 0.0 {
                 let mk = mtime / mlen;
-                for (note, time) in cache {
+                let count = cache.len();
+                for (index, (sn, time)) in cache.into_iter().enumerate() {
                     let dur = mk * time;
-                    if let Some(midi_note) = midi_note_byte(note) {
-                        self.timeline.note(midi_note, dur, 50);
-                        self.count_note(note);
-                    }
+                    self.record(
+                        EventKind::MpItem,
+                        vec![sn],
+                        dur,
+                        Some((index, count)),
+                        false,
+                    );
                     self.timeline.delay(dur);
-                    self.notes.push(PlayNote {
-                        delay: self.note_delay.round_ties_even() as i64,
-                        time: dur.round_ties_even() as i64,
-                        note: if midi_note_byte(note).is_some() {
-                            idv_key(note)
-                        } else {
-                            None
-                        },
-                    });
                     self.note_delay += dur;
                 }
             }
-            self.total_beats += mtime / self.beat_time;
         }
     }
 
     fn finish(mut self) -> ParsedSheet {
-        let _ = &mut self.arpeggio_start;
-        let _ = self.arpeggio_delay_set;
+        // 延音只合并同音高且首尾相接的片段，换拍或变速不重新按键。
+        let mut spans: Vec<(i32, f64, f64)> = Vec::new();
+        let mut last = [None::<usize>; 128];
+        for e in &mut self.score.events {
+            for n in &mut e.notes {
+                let pitch = midi_note_byte(n.tune);
+                if pitch.is_none() && e.kind != EventKind::MpItem {
+                    continue;
+                }
+                if let Some(k) = pitch {
+                    let slot = &mut last[k as usize];
+                    if n.nt.tied {
+                        if let Some(idx) = *slot {
+                            let prev = &mut spans[idx];
+                            if (prev.1 + prev.2 - e.start_ms).abs() < 0.001 {
+                                prev.2 += e.dur_ms;
+                                continue;
+                            }
+                        }
+                        n.nt.tied = false;
+                    }
+                    *slot = Some(spans.len());
+                }
+                spans.push((n.tune, e.start_ms, e.dur_ms));
+            }
+        }
+        for (pitch, start, dur) in spans {
+            if let Some(byte) = midi_note_byte(pitch) {
+                self.timeline.offset = start;
+                self.timeline.note(byte, dur, 50);
+                self.count_note(pitch);
+            }
+            self.notes.push(PlayNote {
+                delay: start.round_ties_even() as i64,
+                time: dur.round_ties_even() as i64,
+                note: idv_key(pitch),
+            });
+        }
+        let duration_ms = (self.duration.max(self.note_delay)).round_ties_even() as i64;
+        self.timeline.offset = duration_ms as f64;
+        self.score.prepare_notation();
         ParsedSheet {
+            score: self.score,
+            duration_ms,
             timeline: self.timeline,
             notes: self.notes,
             total_beats: self.total_beats,
@@ -719,7 +1025,7 @@ impl Parser {
 }
 
 /// Match the tail `(\)|\})((?:\/|-|\.)*)\s?$` of a token.
-fn parse_right_bracket(tok: &str) -> Option<(u8, &str)> {
+pub(crate) fn parse_right_bracket(tok: &str) -> Option<(u8, &str)> {
     let bytes = tok.as_bytes();
     let mut i = bytes.len();
     while i > 0 && matches!(bytes[i - 1], b'/' | b'-' | b'.') {
@@ -872,6 +1178,8 @@ mod tests {
         assert_eq!(v[2], (1500, Some('c')));
         assert_eq!(v[3], (750, Some(',')));
         assert_eq!(v[4], (1500, Some('.')));
+        assert_eq!(p.total_beats, 3.);
+        assert_eq!(p.duration_ms, 2250);
         let sorted = p.sorted_notes();
         let delays: Vec<i64> = sorted.iter().map(|n| n.delay).collect();
         assert_eq!(delays, vec![0, 750, 750, 1500, 1500]);
@@ -939,7 +1247,34 @@ mod tests {
     fn midi_data_parses() {
         let d = midi_data();
         assert_eq!(d.instruments.len(), 128);
+        // Index integrity: removing from dropdown must never shift GM program indices.
+        assert_eq!(d.instruments[125], "126.Helicopter|直升机");
+        assert_eq!(d.instruments[127], "128.Gunshot|枪声");
         assert_eq!(d.instruments[0], "001.Acoustic Grand Piano|平台钢琴");
+        let choices = selectable_instruments();
+        assert!(is_musical_instrument(0));
+        assert!(!is_musical_instrument(127)); // gunshot
+        assert!(!is_musical_instrument(125)); // helicopter
+        assert!(!is_musical_instrument(122)); // seashore
+        assert!(is_musical_instrument(98)); // crystal synth pad stays
+        assert!(is_musical_instrument(110)); // taiko / percussion instruments stay
+        let all_labels: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+        assert!(all_labels
+            .iter()
+            .all(|l| !l.contains("Gunshot") && !l.contains("枪声")));
+        assert!(all_labels
+            .iter()
+            .all(|l| !l.contains("Helicopter") && !l.contains("直升机")));
+        assert!(all_labels
+            .iter()
+            .all(|l| !l.contains("Seashore") && !l.contains("Bird Tweet")));
+        assert!(all_labels
+            .iter()
+            .all(|l| !l.contains("sweep") && !l.contains("sci-fi")));
+        for (idx, label) in &choices {
+            assert_eq!(label, &d.instruments[*idx]);
+        }
+        assert_eq!(choices.len(), 117);
         assert_eq!(note_base_for_key("C"), Some(60));
         assert_eq!(note_base_for_key("F#"), Some(66));
         assert_eq!(note_base_for_key("F5#"), Some(66));

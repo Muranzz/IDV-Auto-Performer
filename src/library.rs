@@ -1,5 +1,6 @@
-//! Recursive sheet library: scans `<exe dir>\乐谱\` for `.txt` / `.dms`
-//! sheets, parses lightweight metadata once per file, caches the result by
+//! Recursive sheet library: scans `<exe dir>\乐谱\` for `.txt` (plain jianpu)
+//! and `.dms` (unencrypted text sheet / encrypted binary sheet) sheets,
+//! parses lightweight metadata once per file, caches the result by
 //! (modified time, size, key-layout) and filters names entirely in memory.
 //!
 //! Nothing here touches the filesystem per frame: scanning runs on a
@@ -9,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::encrypt;
 use crate::sheet::{ahk_num, parse_sheet};
 
 pub const LIBRARY_DIR: &str = "乐谱";
@@ -153,11 +153,6 @@ fn parse_sheet_meta(
     let fs_meta = std::fs::metadata(path).ok();
     let size = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified = fs_meta.as_ref().and_then(|m| m.modified().ok());
-    let encrypted = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("dms"))
-        .unwrap_or(false);
     let mut meta = SheetMeta {
         search_key: format!("{} {}", title, rel_path).to_lowercase(),
         rel_path,
@@ -171,7 +166,7 @@ fn parse_sheet_meta(
         fit_full: false,
         parse_ok: false,
         error: None,
-        encrypted,
+        encrypted: false,
     };
 
     if size >= MAX_SHEET_BYTES {
@@ -185,33 +180,19 @@ fn parse_sheet_meta(
             return (meta, Some(layout_sig(instrument)), modified);
         }
     };
-    // Playable sheet body: for `.dms` files that is the decrypted section
-    // after the `======` divider (the part before it is the read-only comment
-    // shown in the editor); for plain `.txt` files with a divider only the
-    // part after the divider is played, matching `resolve()` at playback time.
-    let body: String = if encrypted || encrypt::is_dms_bytes(&data) {
-        meta.encrypted = true;
-        match encrypt::decrypt_dms(&data) {
-            Some((comment, sheet)) => {
-                if sheet.trim().is_empty() {
-                    comment
-                } else {
-                    sheet
-                }
-            }
-            None => {
-                meta.error = Some("无效的 .dms 加密文件".to_string());
-                return (meta, Some(layout_sig(instrument)), modified);
-            }
-        }
-    } else {
-        let text = String::from_utf8_lossy(&data).into_owned();
-        if encrypt::has_publish_mark(&text) {
-            encrypt::dms_parser(&text).1
-        } else {
-            text
+    // Plain `.txt`, unencrypted text `.dms` and encrypted binary `.dms` all go
+    // through the shared format layer; only the binary magic-header sheet is
+    // marked encrypted, and metadata is read from the single playable body it
+    // returns (the section after the `======` divider for `.dms` files).
+    let loaded = match crate::sheet_io::load_from_bytes(&data) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            meta.error = Some(e);
+            return (meta, Some(layout_sig(instrument)), modified);
         }
     };
+    meta.encrypted = loaded.encrypted;
+    let body = loaded.body;
 
     let (key, bpm) = extract_header(&body);
     if !key.is_empty() {
@@ -319,6 +300,38 @@ pub fn filter_indices(
     out
 }
 
+/// 右键菜单打开后列表可能刷新，用相对路径和文件信息再次核对目标。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteTarget {
+    pub rel: String,
+    pub path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl DeleteTarget {
+    pub fn checked(root: &Path, entry: &SheetMeta) -> Result<Self, String> {
+        let path = &entry.abs_path;
+        let info = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+        let base = root.canonicalize().map_err(|e| e.to_string())?;
+        if !info.is_file()
+            || !is_sheet_file(path)
+            || !resolved.starts_with(&base)
+            || !path.starts_with(root)
+            || normalize_rel(root, path) != entry.rel_path
+        {
+            return Err("只能移除乐谱库内的普通 .txt 或 .dms 文件。".into());
+        }
+        Ok(Self {
+            rel: entry.rel_path.clone(),
+            path: path.clone(),
+            size: info.len(),
+            modified: info.modified().map_err(|e| e.to_string())?,
+        })
+    }
+}
+
 /// In-memory view state for the left list. Rebuilt only when entries, the
 /// query, the pinned set or the "only pinned" toggle changes.
 #[derive(Debug, Default)]
@@ -331,6 +344,10 @@ pub struct LibraryView {
     pub pinned_set: HashSet<String>,
     pub query: String,
     pub only_pinned: bool,
+    /// When true, recently opened sheets are listed first in the filtered view.
+    pub recent_first: bool,
+    /// Most recently opened relative paths first (session-local).
+    pub recent_order: Vec<String>,
     pub scanning: bool,
     pub scanned_once: bool,
 }
@@ -352,6 +369,28 @@ impl LibraryView {
             &self.query,
             self.only_pinned,
         );
+        if self.recent_first && !self.recent_order.is_empty() {
+            let rank: HashMap<&str, usize> = self
+                .recent_order
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.as_str(), i))
+                .collect();
+            self.visible.sort_by_key(|&i| {
+                rank.get(self.entries[i].rel_path.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+    }
+
+    /// Record a successfully opened sheet for the "最近演奏" ordering chip.
+    pub fn record_recent(&mut self, rel: &str) {
+        self.recent_order.retain(|r| r != rel);
+        self.recent_order.insert(0, rel.to_string());
+        if self.recent_first {
+            self.rebuild_visible();
+        }
     }
 
     pub fn set_entries(&mut self, entries: Vec<SheetMeta>) {
@@ -362,6 +401,24 @@ impl LibraryView {
 
     pub fn entry(&self, rel: &str) -> Option<&SheetMeta> {
         self.entries.iter().find(|e| e.rel_path == rel)
+    }
+
+    /// 优先选中当前筛选结果的下一项，删除末项时退回上一项。
+    pub fn forget(&mut self, rel: &str) -> Option<String> {
+        let pos = self
+            .visible
+            .iter()
+            .position(|&i| self.entries[i].rel_path == rel)
+            .unwrap_or(0);
+        self.pinned_set.remove(rel);
+        self.pinned.retain(|s| s != rel);
+        self.recent_order.retain(|s| s != rel);
+        self.entries.retain(|e| e.rel_path != rel);
+        self.rebuild_visible();
+        self.visible
+            .get(pos)
+            .or_else(|| self.visible.last())
+            .map(|&i| self.entries[i].rel_path.clone())
     }
 
     pub fn is_pinned(&self, rel: &str) -> bool {
@@ -485,6 +542,7 @@ pub fn import_into_library(root: &Path, src: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encrypt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -496,6 +554,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn delete_checks_identity_and_preserves_filter_and_neighbor() {
+        let root = temp_root("remove");
+        for file in ["one.txt", "two.dms", "other.txt"] {
+            std::fs::write(root.join(file), "1").unwrap();
+        }
+        let mut v = LibraryView::new(vec!["one.txt".into(), "two.dms".into()]);
+        v.only_pinned = true;
+        v.set_entries(scan_library(&root, &v.pinned, 0, HashMap::new()).entries);
+        v.record_recent("one.txt");
+        let mut entry = v.entry("one.txt").unwrap().clone();
+        let target = DeleteTarget::checked(&root, &entry).unwrap();
+        std::fs::write(&entry.abs_path, "1 2").unwrap();
+        assert_ne!(target, DeleteTarget::checked(&root, &entry).unwrap());
+        assert!(DeleteTarget::checked(&root.join("one.txt"), v.entry("two.dms").unwrap()).is_err());
+        entry.abs_path = root.clone();
+        assert!(DeleteTarget::checked(&root, &entry).is_err());
+        assert_eq!(v.forget("one.txt").as_deref(), Some("two.dms"));
+        assert_eq!(v.pinned_ini_value(), "two.dms");
+        assert!(v.recent_order.is_empty());
+        assert_eq!(v.forget("two.dms"), None);
+        assert_eq!(v.entries.len(), 1);
+        assert!(v.visible.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -566,6 +650,35 @@ mod tests {
     }
 
     #[test]
+    fn recent_first_orders_recently_opened_sheets_and_combines_with_filters() {
+        let root = temp_root("recent_order");
+        std::fs::write(root.join("a.txt"), "1=C\n1 2 |\n").unwrap();
+        std::fs::write(root.join("b.txt"), "1=C\n2 3 |\n").unwrap();
+        std::fs::write(root.join("c.txt"), "1=C\n3 4 |\n").unwrap();
+        let out = scan_library(&root, &[], 0, HashMap::new());
+        let mut view = LibraryView::new(Vec::new());
+        view.set_entries(out.entries);
+        view.recent_first = true;
+        view.record_recent("b.txt");
+        view.record_recent("a.txt");
+        let ordered: Vec<&str> = view
+            .visible
+            .iter()
+            .map(|&i| view.entries[i].rel_path.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["a.txt", "b.txt", "c.txt"]);
+
+        view.query = "c".to_string();
+        view.rebuild_visible();
+        assert_eq!(
+            view.visible.len(),
+            1,
+            "query filter still applies in recent mode"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn seeded_builtin_sheets_only_when_empty() {
         let root = temp_root("seed");
         let builtin = [
@@ -628,6 +741,78 @@ mod tests {
         assert_eq!(txt.key, "1=G");
         assert_eq!(txt.bpm, "100 BPM");
         assert_eq!(txt.notes, "4/4");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_reads_plaintext_text_dms_as_unencrypted() {
+        let root = temp_root("plain_dms");
+        std::fs::write(
+            root.join("明文谱.dms"),
+            "曲名：明文测试\n==============================\n1=G\nbpm=100\n1 2 3 4 | 5 6 7 1 |\n",
+        )
+        .unwrap();
+        // No magic header, UTF-16LE text: the shared decoder must pick it up.
+        let utf16_text = "曲名：UTF16\n==============================\n1=C\nbpm=88\n3 4 5 6 |\n";
+        let utf16_raw: Vec<u8> = utf16_text
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        std::fs::write(root.join("utf16.dms"), &utf16_raw).unwrap();
+
+        let out = scan_library(&root, &[], 0, HashMap::new());
+        assert_eq!(out.entries.len(), 2);
+        let plain = out
+            .entries
+            .iter()
+            .find(|e| e.rel_path.starts_with("明文"))
+            .unwrap();
+        assert!(!plain.encrypted);
+        assert!(plain.parse_ok);
+        assert_eq!(plain.key, "1=G");
+        assert_eq!(plain.bpm, "100 BPM");
+        assert_eq!(plain.notes, "8/8");
+        assert!(plain.fit_full);
+
+        let u16 = out
+            .entries
+            .iter()
+            .find(|e| e.rel_path.ends_with("utf16.dms"))
+            .unwrap();
+        assert!(!u16.encrypted);
+        assert!(u16.parse_ok);
+        assert_eq!(u16.key, "1=C");
+        assert_eq!(u16.bpm, "88 BPM");
+        assert_eq!(u16.notes, "4/4");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_text_dms_is_scanned_on_second_pass() {
+        let root = temp_root("seed_dms");
+        let builtin = [SeedSheet {
+            file_name: "种子谱.dms",
+            content:
+                "标题：种子谱\n格式版本：1\n==============================\n1=C\nbpm=90\n1// 2//\n",
+        }];
+        assert!(ensure_library_seeded(&root, &builtin));
+        let out = scan_library(&root, &[], 0, HashMap::new());
+        let entry = out
+            .entries
+            .iter()
+            .find(|e| e.rel_path.ends_with(".dms"))
+            .unwrap();
+        assert!(!entry.encrypted);
+        assert!(entry.parse_ok);
+        assert_eq!(entry.key, "1=C");
+        assert_eq!(entry.bpm, "90 BPM");
+        assert_eq!(entry.notes, "2/2");
+        // Second scan (cache hit) keeps the unencrypted text `.dms` entry.
+        let out2 = scan_library(&root, &[], 0, out.cache);
+        assert_eq!(out2.entries.len(), 1);
+        let again = &out2.entries[0];
+        assert!(!again.encrypted);
+        assert_eq!(again.key, "1=C");
         let _ = std::fs::remove_dir_all(&root);
     }
 

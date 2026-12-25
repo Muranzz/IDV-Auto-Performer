@@ -9,7 +9,7 @@
 #   IdentityVAutoPerformer.zip.sha256   SHA-256 of the archive (lower-case hex + file name)
 #   version.txt                                current version, read from Cargo.toml
 #
-# Publish: create a GitHub Release whose tag is "v<version>" and upload the three files.
+# Publish the three files plus the standalone executable on the corresponding tag.
 param(
     [string]$Exe = "",
     [string]$OutDir = ""

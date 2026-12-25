@@ -21,11 +21,9 @@ Usage:
       [--transpose -12] [--mode block|melody] [--source URL] [--license TEXT]
 """
 import argparse
-import itertools
 import struct
 import sys
 from collections import defaultdict
-from fractions import Fraction
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +80,8 @@ def parse_track(body):
             if meta_type == 0x51 and length == 3:
                 us = (payload[0] << 16) | (payload[1] << 8) | payload[2]
                 events.append(("tempo", tick, us))
+            elif meta_type == 0x58 and length >= 2 and payload[0] and payload[1] <= 6:
+                events.append(("meter", tick, (payload[0], 1 << payload[1])))
             elif meta_type == 0x03:
                 events.append(("name", tick, payload.decode("latin1", "replace")))
             elif meta_type == 0x2F:
@@ -159,57 +159,23 @@ def midi_to_jianpu(pitch, key_name):
     return f"{prefix}{digit}{acc}"
 
 
-def build_duration_table():
-    """BFS over marker strings `/ - .` -> minimal suffix for durations on a
-    1/16-beat grid (keys are duration * 16)."""
-    best = {16: ""}
-
-    def evaluate(s):
-        total = Fraction(1)
-        last = Fraction(1)
-        idx = 0
-        while idx < len(s):
-            c = s[idx]
-            end = idx
-            while end < len(s) and s[end] == c:
-                end += 1
-            run = end - idx
-            if c == "/":
-                t = last / (2 ** run)
-                total = total - last + t
-                last = t
-            elif c == "-":
-                total += run
-                last = Fraction(1)
-            elif c == ".":
-                db = last
-                for _ in range(run):
-                    db /= 2
-                    total += db
-            idx = end
-        return total
-
-    for length in range(1, 10):
-        for tup in itertools.product("/-.", repeat=length):
-            s = "".join(tup)
-            val = evaluate(s)
-            if val <= 0 or val > 16:
-                continue
-            key = val * 16
-            if key.denominator != 1:
-                continue
-            k = int(key)
-            if k not in best or len(s) < len(best[k]):
-                best[k] = s
-    return best
+def meter_map(tracks, division, start_beat=None):
+    """以 1/16 拍为单位，截取片段时继承片段起点之前的拍号。"""
+    meters = {0: (4, 4)}
+    changes = sorted((ev for tr in tracks for ev in tr if ev[0] == "meter"),
+                     key=lambda ev: ev[1])
+    for _, tick, meter in changes:
+        at = round((tick / division - (start_beat or 0)) * 16)
+        meters[max(0, at)] = meter
+    return meters
 
 
-DUR_TABLE = build_duration_table()
-
-
-def dur_suffix(beats):
-    k = round(beats * 16)
-    return DUR_TABLE.get(k)
+# 5/16 拍保留为单个复合音值，避免旧版播放器在小节内重新起音。
+DUR_TABLE = {
+    64: "---", 48: "--", 32: "-", 28: "..", 24: ".", 16: "",
+    15: "/...", 14: "/..", 12: "/.", 8: "/", 7: "//..", 6: "//.", 5: "//-////",
+    4: "//", 3: "///.", 2: "///", 1: "////",
+}
 
 
 def choose_key(notes):
@@ -265,73 +231,62 @@ def build_groups(notes, grid, mode):
     return groups
 
 
-def render(groups, key, bpm, title, source, license_note):
+def render(groups, key, bpm, title, source, license_note, meters=None):
     lines = [f"# {title}"]
     if source:
         lines.append(f"# 来源：{source}")
     if license_note:
         lines.append(f"# 许可：{license_note}")
     lines.append("# 由 midi_to_jianpu.py 自动转换")
-    lines.append(f"1={key}")
+    lines.append("1=B5" if key == "B" else f"1={key}")
     lines.append(f"bpm={bpm}")
-    lines.append("")
-
-    # beat length for rest timing doesn't affect tokens; parser computes it
-    rest_token = "-------1"
-    cursor = 0.0
-    cur_line = []
-    cur_chars = 0
-    line_limit = 88
+    meters = meters or {0: (4, 4)}
+    changes = iter(sorted(meters))
+    change = next(changes)
+    cursor = bar_end = bars = 0
+    bar_length = 64
+    row = []
 
     def flush():
-        nonlocal cur_line, cur_chars
-        if cur_line:
-            lines.append(" ".join(cur_line))
-            cur_line = []
-            cur_chars = 0
+        if row:
+            lines.append(" ".join(row))
+            row.clear()
 
-    def emit(tok):
-        nonlocal cur_chars
-        if cur_chars + len(tok) + 1 > line_limit:
-            flush()
-        cur_line.append(tok)
-        cur_chars += len(tok) + 1
-
-    def emit_rest(beats):
-        remaining = max(0, round(beats * 16))
-        while remaining > 0:
-            chunk = remaining
-            suffix = None
-            while chunk > 0:
-                suffix = dur_suffix(chunk / 16.0)
-                if suffix is not None:
-                    break
-                chunk -= 1
-            if suffix is None:
-                raise RuntimeError(f"cannot express rest of {beats} beats")
-            emit(rest_token + suffix)
-            remaining -= chunk
+    def emit_until(end, pitches):
+        nonlocal cursor, change, bar_end, bar_length, bars
+        tied = False
+        while cursor < end:
+            if cursor == change or cursor == bar_end:
+                if cursor:
+                    row.append("|")
+                    bars += 1
+                    if bars % 4 == 0:
+                        flush()
+                if cursor == change:
+                    flush()
+                    n, d = meters[cursor]
+                    lines.append(f"meter={n}/{d}")
+                    bar_length = 64 * n // d
+                    change = next(changes, float("inf"))
+                bar_end = cursor + bar_length
+            remaining = min(end, bar_end, change) - cursor
+            chunk = next(k for k in DUR_TABLE if k <= remaining)
+            if not pitches:
+                token = "-------1"
+            else:
+                prefix = "& " if tied else ""
+                token = " ".join(prefix + midi_to_jianpu(p, key) for p in pitches)
+                if len(pitches) > 1:
+                    token = f"( {token} )"
+            row.append(token + DUR_TABLE[chunk])
+            cursor += chunk
+            tied = True
 
     for start, dur, pitches in groups:
-        if start > cursor + 1e-9:
-            emit_rest(start - cursor)
-            cursor = start
-        suffix = None
-        d16 = max(1, round(dur * 16))
-        while d16 > 0:
-            suffix = dur_suffix(d16 / 16.0)
-            if suffix is not None:
-                break
-            d16 -= 1
-        if suffix is None:
-            raise RuntimeError(f"cannot express duration {dur} beats")
-        if len(pitches) == 1:
-            emit(midi_to_jianpu(pitches[0], key) + suffix)
-        else:
-            body = " ".join(midi_to_jianpu(p, key) for p in pitches)
-            emit(f"( {body} ){suffix}")
-        cursor += d16 / 16.0
-
+        emit_until(round(start * 16), [])
+        emit_until(round((start + dur) * 16), pitches)
+    if row:
+        row.append("|")
     flush()
     return "\n".join(lines) + "\n"
 
@@ -352,7 +307,18 @@ def convert(args):
 
     # Tracks with notes, in order; Mutopia piano MIDIs use track 0 = control.
     melodic = [ti for ti, ns in enumerate(all_notes) if ns]
-    if args.track == "upper":
+    if args.tracks:
+        sel = []
+        for raw in args.tracks.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            ti = int(raw)
+            if 0 <= ti < len(all_notes) and ti not in sel:
+                sel.append(ti)
+        if not sel:
+            raise SystemExit("no valid tracks in --tracks")
+    elif args.track == "upper":
         sel = melodic[:1]
     elif args.track == "lower":
         sel = melodic[1:2] if len(melodic) > 1 else melodic[:1]
@@ -419,7 +385,8 @@ def convert(args):
         raise SystemExit(f"unsupported key: {key}")
     grid = args.grid
     groups = build_groups(shifted, grid, args.mode)
-    text = render(groups, key, bpm, args.title, args.source, args.license)
+    text = render(groups, key, bpm, args.title, args.source, args.license,
+                  meter_map(tracks, division, args.start_beat))
     with open(args.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     pitches = [p for _, _, p in shifted]
@@ -459,6 +426,8 @@ if __name__ == "__main__":
     ap.add_argument("--source", default="")
     ap.add_argument("--license", default="")
     ap.add_argument("--track", choices=["upper", "lower", "both", "all"], default="upper")
+    ap.add_argument("--tracks", default=None,
+                    help="comma-separated original MIDI track indices to select (overrides --track)")
     ap.add_argument("--mode", choices=["block", "melody"], default="block")
     ap.add_argument("--start-beat", type=float, default=None)
     ap.add_argument("--end-beat", type=float, default=None)

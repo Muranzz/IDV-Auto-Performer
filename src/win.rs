@@ -541,13 +541,40 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// Kernel object names for the single-instance mutex and activation event.
+/// Default (no `IDV_INSTANCE_SCOPE`) returns the exact historical names.
+/// Setting `IDV_INSTANCE_SCOPE` to an ASCII token isolates an automated QA run
+/// in its own namespace so it never surfaces or disturbs an already running
+/// user/test instance. Normal launches never set this variable.
+fn instance_object_names_for(scope: Option<&str>) -> (String, String) {
+    let cleaned: String = scope
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        (
+            "Local\\IDV_Auto_Performer_SingleInstance".to_string(),
+            "Local\\IDV_Auto_Performer_Activate".to_string(),
+        )
+    } else {
+        (
+            format!("Local\\IDV_Auto_Performer_SingleInstance_{cleaned}"),
+            format!("Local\\IDV_Auto_Performer_Activate_{cleaned}"),
+        )
+    }
+}
+
 /// Only one instance may run per Windows session. The first instance gets
 /// `Some(guard)`; any later launch asks the running instance to surface its
 /// main window (even if it is hidden in the tray) and gets `None`, so no
 /// second main window or tray icon can ever appear.
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    let mutex_name = to_wide("Local\\IDV_Auto_Performer_SingleInstance");
-    let event_name = to_wide("Local\\IDV_Auto_Performer_Activate");
+    let scope = std::env::var("IDV_INSTANCE_SCOPE").ok();
+    let (mutex_name, event_name) = instance_object_names_for(scope.as_deref());
+    let mutex_name = to_wide(&mutex_name);
+    let event_name = to_wide(&event_name);
     unsafe {
         let mutex = CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
         let already_running = !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
@@ -860,6 +887,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instance_scope_defaults_to_legacy_names_and_isolates_explicit_qa_scope() {
+        let (m_default, e_default) = instance_object_names_for(None);
+        assert_eq!(m_default, "Local\\IDV_Auto_Performer_SingleInstance");
+        assert_eq!(e_default, "Local\\IDV_Auto_Performer_Activate");
+        assert_eq!(
+            instance_object_names_for(Some("  ")),
+            instance_object_names_for(None)
+        );
+
+        let (m_qa, e_qa) = instance_object_names_for(Some("dms-qa1"));
+        assert_eq!(m_qa, "Local\\IDV_Auto_Performer_SingleInstance_dms-qa1");
+        assert_eq!(e_qa, "Local\\IDV_Auto_Performer_Activate_dms-qa1");
+        let (m_bad, _) = instance_object_names_for(Some("bad\\name!*"));
+        assert_eq!(m_bad, "Local\\IDV_Auto_Performer_SingleInstance_badname");
+    }
+
+    #[test]
     fn url_parsing() {
         assert_eq!(
             parse_http_url("https://github.com/a/b.txt"),
@@ -898,4 +942,45 @@ mod tests {
         );
         assert_eq!(resolve_redirect_url("https://example.com/a", ""), None);
     }
+}
+
+/// 仅请求 Windows 将单个文件移入回收站。独立 STA 避免改变主线程的 COM 模式。
+pub fn recycle_sheet(path: &std::path::Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_EARLYFAILURE,
+        FOFX_RECYCLEONDELETE, FOF_NOERRORUI, FOF_SILENT,
+    };
+    let source = path.to_owned();
+    let aborted = std::thread::spawn(move || -> windows::core::Result<bool> {
+        // SAFETY: COM 对象在该线程创建和释放，操作结束后再匹配调用 CoUninitialize。
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let result = (|| {
+                let op: IFileOperation =
+                    CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(source.as_os_str()), None)?;
+                op.SetOperationFlags(
+                    FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE | FOF_NOERRORUI | FOF_SILENT,
+                )?;
+                op.DeleteItem(&item, None)?;
+                op.PerformOperations()?;
+                Ok(op.GetAnyOperationsAborted()?.as_bool())
+            })();
+            CoUninitialize();
+            result
+        }
+    })
+    .join()
+    .map_err(|_| "回收站操作中断".to_owned())?
+    .map_err(|err| err.to_string())?;
+    if aborted || path.try_exists().unwrap_or(true) {
+        return Err("操作已取消，或该位置不支持回收站。".into());
+    }
+    Ok(())
 }

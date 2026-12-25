@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: 检查代码格式
+        run: cargo fmt --all -- --check
+      - name: 单元测试
+        run: cargo test --release --locked
+      - name: 构建 Windows 版本
+        run: cargo build --locked --release
+      - name: 验证曲库、MIDI 转换与回读
+        shell: pwsh
+        run: |
+          python -X utf8 -B tools/build_builtin_sheets.py --check
+          if ($LASTEXITCODE) { throw "内置乐谱与配方不一致" }
+          python -X utf8 -B tools/verify_builtin_sheets.py target/release/IDV-Auto-Performer.exe
+          if ($LASTEXITCODE) { throw "逐音校验失败" }
+          foreach ($ext in 'txt','dms') {
+            $out = "target/smoke.$ext"
+            $exe = './target/release/IDV-Auto-Performer.exe'
+            & $exe --import-midi tools/midi_sources/ode_to_joy.mid $out "$out.json" | Out-Null
+            if ($LASTEXITCODE) { throw "MIDI 导入失败" }
+            & $exe --dump $out "$out.dump.json" | Out-Null
+            if ($LASTEXITCODE) { throw "导出数据读取失败" }
+            $report = Get-Content -Raw "$out.json" | ConvertFrom-Json
+            $dump = Get-Content -Raw "$out.dump.json" | ConvertFrom-Json
+            if (!$report.ok -or !$dump.note_count -or $report.kept_notes -ne $dump.note_count) { throw "音符数不符" }
+          }
+      - name: 生成发布附件
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          ./tools/package_release.ps1
+          $version = (Get-Content -Raw dist/version.txt).Trim()
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "版本标签与 Cargo.toml 不一致" }
+          $changes = Get-Content -Raw assets/changes.md
+          $pattern = '(?ms)^## ' + [regex]::Escape($env:GITHUB_REF_NAME) + '\s*$\n(.*?)(?=^## |\z)'
+          $notes = [regex]::Match($changes, $pattern).Groups[1].Value.Trim()
+          if (!$notes) { throw "缺少对应的更新日志" }
+          Set-Content -Path dist/notes.md -Value $notes -Encoding utf8NoBOM
+          Copy-Item -LiteralPath target/release/IDV-Auto-Performer.exe -Destination dist/
+          Expand-Archive -LiteralPath dist/IdentityVAutoPerformer.zip -DestinationPath target/unpacked
+          if ((Get-FileHash target/unpacked/IDV-Auto-Performer.exe).Hash -ne (Get-FileHash dist/IDV-Auto-Performer.exe).Hash) { throw "更新包内容不符" }
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        with:
+          name: IDV-Auto-Performer-windows-x86_64
+          path: target/release/IDV-Auto-Performer.exe
+          retention-days: 14
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: 发布 Windows 版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tr -d '\r' < IdentityVAutoPerformer.zip.sha256 | sha256sum --check -
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "第五人格演奏助手 $GITHUB_REF_NAME" --notes-file notes.md \
+            IDV-Auto-Performer.exe IdentityVAutoPerformer.zip IdentityVAutoPerformer.zip.sha256 version.txt

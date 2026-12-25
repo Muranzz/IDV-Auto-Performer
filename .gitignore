@@ -15,3 +15,7 @@
 # Python caches
 __pycache__/
 *.pyc
+
+# IDE local state
+.idea/
+.vscode/

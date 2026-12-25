@@ -67,6 +67,7 @@ def parse(content, note_data, instrument=0):
     base = 60
     beat_time = round(60000 / 80, 2)
     total_beats = 0.0
+    furthest_beat = 0.0
     notes = []
     note_delay = 0.0
     arpeggio_start = 0.0
@@ -115,6 +116,9 @@ def parse(content, note_data, instrument=0):
 
         m = re.search(r'rollback=(\d+\.?\d*)', line, re.I)
         if m:
+            # 回退叠加的声部共用时间轴，曲长取各段终点的最大值。
+            furthest_beat = max(furthest_beat, total_beats)
+            total_beats = max(0.0, total_beats - float(m.group(1)))
             back = float(m.group(1)) * beat_time
             if back <= ns.offset:
                 ns.delay(-back)
@@ -232,7 +236,7 @@ def parse(content, note_data, instrument=0):
                     fit += 1
 
     return {
-        'beats': total_beats,
+        'beats': max(furthest_beat, total_beats),
         'note_count': note_count,
         'fit_count': fit,
         'notes': notes,

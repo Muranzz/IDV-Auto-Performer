@@ -4,9 +4,13 @@
 For each recipe:
   1. recompute the expected keyboard events straight from the source MIDI
      (same note grouping rules as tools/midi_to_jianpu.py);
-  2. run the built Rust binary `--dump` on the bundled .txt using the single
+  2. run the built Rust binary `--dump` on the bundled `.dms` using the single
      Identity V 36-key layout (21 white keys + 15 black keys);
-  3. compare event count, delays, durations, keys and fit counts.
+  3. run `--dump` on the legacy `.txt` counterpart and assert the two JSON
+     dumps are identical, proving switching the default format to plain-text
+     `.dms` left the playback timeline unchanged;
+  4. compare event count, delays, durations, keys and fit counts against the
+     original MIDI events.
 
 Usage: python tools/verify_builtin_sheets.py [path/to/IDV-Auto-Performer.exe]
 """
@@ -18,57 +22,11 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import midi_to_jianpu as conv
+from builtin_recipes import RECIPES
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIDI_DIR = os.path.join(ROOT, "tools", "midi_sources")
 SHEET_DIR = os.path.join(ROOT, "assets", "builtin_sheets")
-
-RECIPES = [
-    {
-        "name": "fur_elise_theme.txt",
-        "midi": "fur_elise.mid",
-        "track": "upper",
-        "mode": "block",
-        "start_beat": 0.0,
-        "end_beat": 24.0,
-        "transpose": -12,
-        "key": "C",
-        "bpm": 72,
-    },
-    {
-        "name": "minuet_g.txt",
-        "midi": "minuet_g.mid",
-        "track": "both",
-        "mode": "block",
-        "start_beat": None,
-        "end_beat": None,
-        "transpose": 0,
-        "key": "G",
-        "bpm": 140,
-    },
-    {
-        "name": "ode_to_joy.txt",
-        "midi": "ode_to_joy.mid",
-        "track": "both",
-        "mode": "block",
-        "start_beat": None,
-        "end_beat": None,
-        "transpose": 0,
-        "key": "G",
-        "bpm": 100,
-    },
-    {
-        "name": "prelude_c.txt",
-        "midi": "prelude_c.mid",
-        "track": "both",
-        "mode": "block",
-        "start_beat": None,
-        "end_beat": None,
-        "transpose": 0,
-        "key": "C",
-        "bpm": 60,
-    },
-]
 
 # Identity V full 36-key layout from src/sheet.rs (the only supported layout).
 IDV_MAP = {
@@ -85,10 +43,14 @@ def expected_events(recipe):
     division, tracks = conv.parse_midi(os.path.join(MIDI_DIR, recipe["midi"]))
     per_track = [conv.track_notes(t, division) for t in tracks]
     melodic = [i for i, ns in enumerate(per_track) if ns]
-    if recipe["track"] == "upper":
+    if recipe.get("tracks") is not None:
+        sel = [ti for ti in recipe["tracks"] if per_track[ti]]
+    elif recipe["track"] == "upper":
         sel = melodic[:1]
     elif recipe["track"] == "both":
         sel = melodic[:2]
+    elif recipe["track"] == "all":
+        sel = melodic
     else:
         sel = melodic
     notes = []
@@ -142,10 +104,19 @@ def main():
     exe = os.path.abspath(exe)
     failures = []
     for recipe in RECIPES:
-        sheet = os.path.join(SHEET_DIR, recipe["name"])
+        sheet = os.path.join(SHEET_DIR, f"{recipe['slug']}.dms")
+        legacy = os.path.join(SHEET_DIR, f"{recipe['slug']}.txt")
         events, key_name, bpm, n_notes = expected_events(recipe)
-        print(f"=== {recipe['name']} (1={key_name}, bpm={bpm}, {n_notes} MIDI notes -> {len(events)} events)")
+        print(f"=== {recipe['slug']}.dms (1={key_name}, bpm={bpm}, {n_notes} MIDI notes -> {len(events)} events)")
+
         data = dump(exe, sheet)
+        # The legacy `.txt` must parse to the identical timeline as the `.dms`.
+        legacy_data = dump(exe, legacy)
+        if data != legacy_data:
+            failures.append((recipe["slug"], "roundtrip",
+                             [".dms and .txt --dump outputs differ"]))
+            print("  [roundtrip] FAIL: .dms vs .txt dump differ")
+
         got = data["notes"]
         exp_keys = [expected_key(p) for _, _, p in events]
         ok = True
@@ -167,7 +138,7 @@ def main():
         status = "OK" if ok else "FAIL " + "; ".join(reasons)
         print(f"  [第五人格 36 键] {data['status']} -> {status}")
         if not ok:
-            failures.append((recipe["name"], "idv_36", reasons))
+            failures.append((recipe["slug"], "idv_36", reasons))
     if failures:
         print(f"\n{len(failures)} check(s) FAILED")
         sys.exit(1)
