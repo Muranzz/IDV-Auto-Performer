@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert a standard MIDI file (piano score) into jianpu text for 第五人格演奏助手.
 
-The output follows the syntax understood by `src/sheet.rs`:
+The output follows the syntax understood by `src/domain/score/parser.rs`:
   * `1=C` / `1=G` ... key marker (base octave C4..B4, MIDI 60..71);
   * `bpm=<n>` tempo marker (only 30 < bpm < 600 takes effect);
   * digits 1-7, `+` / `-` octave prefixes, `#` / `b` accidentals;

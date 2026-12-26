@@ -1,63 +1,32 @@
-//! egui front-end: main window, setup modal, message dialogs, tray & hotkeys.
-//!
-//! The layout keeps the original 500x782 frameless always-on-top window, but
-//! the visuals are a clean card-based design (soft gradient background, rounded
-//! cards, filled / outlined buttons with vector icons) and all labels, buttons,
-//! options, messages and dialogs are in Simplified Chinese.
-
-mod actions;
-mod dms_export;
-mod follow_grid;
-mod midi_ui;
-#[allow(dead_code)]
-mod practice_ui;
-mod stage_ui;
+//! 桌面入口和每帧调度。
+mod design;
+mod dialogs;
+mod file_dialogs;
+mod score;
+mod settings;
+mod shell;
+mod stage;
 mod state;
-mod theme;
-mod tray;
-#[allow(dead_code)]
-mod ui_main;
-mod ui_modals;
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, Once};
+mod transport;
+use crate::app::design::{
+    load_window_icon, MIN_WIN_H, MIN_WIN_W, WIN_H, WIN_RADIUS, WIN_SHADOW_BLUR,
+    WIN_SHADOW_OFFSET_Y, WIN_SHADOW_PAD, WIN_W,
+};
+#[cfg(test)]
+use crate::app::shell::tray::load_tray_rgba;
+use crate::app::shell::tray::{HIDDEN_TO_TRAY, MAIN_HWND};
+#[cfg(test)]
+use crate::app::state::tray_window_item_label;
+use crate::app::state::{close_action, AssistantApp, CloseAction};
+use crate::infra::windows as win;
+use crate::meta;
+use crate::services::document::SheetMode;
+use eframe::egui;
+use egui::{Color32, Rounding};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use eframe::egui;
-use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-use crate::encrypt;
-use crate::hotkeys::{self, Hotkey};
-use crate::library::{self, CachedMeta, LibraryView, SeedSheet, SheetMeta};
-use crate::logging;
-use crate::meta;
-use crate::midi::NotePlayer;
-use crate::player::{self, IdvPlayer, PlayOptions, StartError};
-use crate::practice::{self, SPEED_PRESETS};
-use crate::settings::{IniFile, Settings};
-use crate::sheet::{midi_data, parse_sheet, ParsedSheet};
-use crate::sheet_io;
-use crate::update::{self, UpdateEvent, UpdateSource};
-use crate::win;
-
-#[allow(unused_imports)]
-use self::midi_ui::*;
-#[allow(unused_imports)]
-use self::practice_ui::*;
-pub use self::state::AssistantApp;
-#[allow(unused_imports)]
-use self::state::*;
-#[allow(unused_imports)]
-use self::theme::*;
-pub use self::tray::request_show_window;
-#[allow(unused_imports)]
-use self::tray::*;
-
+pub use self::shell::tray::request_show_window;
 impl eframe::App for AssistantApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Remember our HWND once the window exists so tray events / the wake
@@ -71,54 +40,61 @@ impl eframe::App for AssistantApp {
         // outside `show_window` surfaced the window (e.g. a second launch's
         // fallback path or the Windows shell), the tray item must switch back
         // to "隐藏到托盘" instead of offering "显示主窗口".
-        if self.hidden_to_tray {
+        if self.shell.hidden_to_tray {
             let hwnd = MAIN_HWND.load(Ordering::SeqCst);
-            if hwnd != 0 && unsafe { win::IsWindowVisible(hwnd) != 0 } {
-                self.hidden_to_tray = false;
+            if win::visible(hwnd) {
+                self.shell.hidden_to_tray = false;
                 HIDDEN_TO_TRAY.store(false, Ordering::SeqCst);
             }
         }
         // Alt+F4 / taskbar close: follow the saved close preference ("最小化到
         // 托盘" hides, "直接退出" quits). Tray "退出" and an updater restart set
         // `quitting` first and always bypass the preference.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            match close_action(self.tray.is_some(), self.settings.close_to_tray) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.shell.quitting {
+            match close_action(
+                self.shell.tray.is_some(),
+                self.preferences.settings.close_to_tray,
+            ) {
                 CloseAction::HideToTray => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.hide_to_tray(ctx);
                 }
                 CloseAction::Exit => {
-                    self.quitting = true;
+                    self.shell.quitting = true;
                 }
             }
         }
         self.poll_channels(ctx);
         self.handle_dropped_files(ctx);
-        self.poll_library(ctx);
+        if self.shell.song_form.is_none() {
+            self.poll_library(ctx);
+        }
 
         // Refresh the folder when the window regains focus (the user may have
         // added or edited sheets in Explorer).
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if focused && !self.was_focused {
+        if focused && !self.shell.was_focused {
             self.request_rescan(ctx);
         }
-        self.was_focused = focused;
+        self.shell.was_focused = focused;
 
         // 弹窗内的保存快捷键不能同时写入正在编辑的乐谱。
-        let blocked = self.dialog.is_some()
-            || self.setup_open
-            || self.midi_form.open
-            || self.dms_export.is_some();
+        let blocked = self.shell.dialog.is_some()
+            || self.preferences.setup_open
+            || self.shell.midi_form.open
+            || self.shell.song_form.is_some()
+            || self.shell.dms_export.is_some();
         if !blocked
-            && self.sheet_mode == SheetMode::Normal
-            && self.current_path.is_some()
-            && self.dirty
+            && self.document.sheet_mode == SheetMode::Normal
+            && self.document.current_path.is_some()
+            && self.document.dirty
             && ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command)
             && self.save_current_sheet()
         {
             self.request_rescan(ctx);
         }
 
+        let previous_display = self.follow.display_options();
         let origin = ctx.screen_rect().min;
         egui::CentralPanel::default()
             .frame(
@@ -142,18 +118,26 @@ impl eframe::App for AssistantApp {
                 self.ui_stage_main(ui, origin, blocked);
             });
 
+        if let Err(e) = self
+            .follow
+            .display_options()
+            .save_if_changed(previous_display, &self.preferences.ini_path)
+        {
+            crate::infra::logging::write(&format!("无法保存谱面显示偏好：{e}"), 1);
+        }
         self.ui_setup(ctx);
         self.ui_midi_import(ctx);
         self.ui_dms_export(ctx);
+        self.ui_song_info(ctx);
         self.ui_dialog(ctx);
-        self.sync_tray();
+        self.sync_tray(ctx);
 
         // While hidden, never ask eframe to repaint: winit uses
         // RedrawWindow(RDW_INTERNALPAINT) on Windows, which a hidden window
         // never turns into WM_PAINT, so eframe's timer would spin at 100% CPU
         // without ever calling update(). Tray events and the wake thread post
         // WM_PAINT explicitly instead.
-        if !self.hidden_to_tray {
+        if !self.shell.hidden_to_tray {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -172,7 +156,7 @@ impl eframe::App for AssistantApp {
 /// Build the startup sample sheet (version log + video links + demo tune),
 /// ported from `Gui.ahk`.
 fn build_sample_sheet() -> String {
-    let changes = include_str!("../assets/changes.md");
+    let changes = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/changes.md"));
     let mut changelog = String::new();
     let mut flag = 0;
     for line in changes.lines() {

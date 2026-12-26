@@ -15,7 +15,7 @@ Field semantics match `tools/midi_to_jianpu.py` and `tools/verify_builtin_sheets
 """
 
 # One entry per bundled sheet. Order here mirrors the order in
-# `src/app/state.rs` (BUILTIN_SHEETS) and its legacy `.txt` test array.
+# `src/services/library/builtin.rs` (BUILTIN_SHEETS) and its legacy `.txt` test array.
 RECIPES = [
     {
         "slug": "fur_elise",

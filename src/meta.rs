@@ -1,6 +1,6 @@
 //! Application metadata: display names, version and release file names.
 
-#[allow(dead_code)]
+pub const AUTHOR: &str = "慕然 · Muranzz";
 pub const NAME_EN: &str = "IDV Auto Performer";
 pub const NAME_ZH: &str = "第五人格演奏助手";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

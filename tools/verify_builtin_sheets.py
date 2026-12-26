@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIDI_DIR = os.path.join(ROOT, "tools", "midi_sources")
 SHEET_DIR = os.path.join(ROOT, "assets", "builtin_sheets")
 
-# Identity V full 36-key layout from src/sheet.rs (the only supported layout).
+# Identity V full 36-key layout from src/domain/score/instruments.rs (the only supported layout).
 IDV_MAP = {
     48: ",", 49: "l", 50: ".", 51: ";", 52: "/", 53: "i", 54: "9",
     55: "o", 56: "0", 57: "p", 58: "-", 59: "[",

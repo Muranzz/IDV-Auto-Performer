@@ -1,0 +1,10 @@
+mod fonts;
+mod icons;
+mod paint;
+mod palette;
+mod widgets;
+pub(in crate::app) use fonts::*;
+pub(in crate::app) use icons::*;
+pub(in crate::app) use paint::*;
+pub(in crate::app) use palette::*;
+pub(in crate::app) use widgets::*;
