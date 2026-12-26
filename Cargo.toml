@@ -1,6 +1,6 @@
 [package]
 name = "idv-performance-assistant"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "第五人格演奏助手：从简谱（数字谱）解析 MIDI 时间线并在《第五人格》中自动演奏（完整 36 键）"
 license = "MIT"

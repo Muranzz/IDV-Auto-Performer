@@ -364,6 +364,12 @@ powershell -ExecutionPolicy Bypass -File tools/package_release.ps1
 
 ## 更新日志
 
+### v1.1.1
+
+- 五线谱改用内嵌 Bravura 制谱字体，跟谱按拍分组并自动滚动居中，简谱和弦可在纵排与横排间切换。
+- 改进 36 键 MIDI 多声部导入的选轨与声部分配；标题和曲名改用「汉仪第五人格体」。
+- 工程按四层结构重组，详见[完整更新日志](assets/changes.md#v111)。
+
 ### v1.1.0
 
 - 增加五线谱、数字简谱、按键映射跟谱与分段、变速、循环练习。
